@@ -1,0 +1,14 @@
+version: '1.0'
+anchor_a: anchor_a.svg
+anchor_b: anchor_b.svg
+inherit_whitelist:
+- zones_6_coordinates
+- font_hierarchy
+- card_border_and_padding_rhythm
+- whitespace_balance
+inherit_blacklist:
+- sample_text
+- sample_entities_and_numbers
+- absolute_body_coordinates
+- fixed_card_count
+- fixed_chart_type

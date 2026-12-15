@@ -1,0 +1,25 @@
+{
+  "name": "@local/ppt-expert",
+  "version": "0.1.0",
+  "description": "DSH Presentation Expert: 专业级原生可编辑 PPT 生成、公司模板蒸馏、多色系与双阶段 QA 门禁插件。",
+  "type": "module",
+  "main": "./index.js",
+  "engines": {
+    "dsh": ">=0.2.2-rc.5"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "skills"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

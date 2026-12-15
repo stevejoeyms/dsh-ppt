@@ -1,0 +1,155 @@
+"""Preset loader and strict non-L1 override validator (SSOT)."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .errors import EngineError
+from .security import canonical_sha256, project_root, resolve_contained_path
+
+_PROFILE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
+
+
+def _presets_dir() -> Path:
+    return project_root() / "presets"
+
+
+def list_presets() -> list[dict[str, Any]]:
+    """Return available preset profiles."""
+    profiles_dir = _presets_dir() / "profiles"
+    items: list[dict[str, Any]] = []
+    if not profiles_dir.exists():
+        return items
+    for p in sorted(profiles_dir.glob("*.yaml")):
+        data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        items.append(
+            {
+                "profile_id": data.get("profile_id", p.stem),
+                "display_name": data.get("display_name", p.stem),
+                "consumption_mode": data.get("consumption_mode"),
+                "default_task_type": data.get("default_task_type"),
+                "scan_pattern": data.get("scan_pattern"),
+            }
+        )
+    return items
+
+
+def _check_for_l1_keys(obj: Any, l1_keys: set[str], prefix: str = "") -> None:
+    """Recursively reject any attempt to override L1 keys at top-level or nested levels."""
+    if not isinstance(obj, dict):
+        return
+    for key, val in obj.items():
+        full_key = f"{prefix}.{key}" if prefix else str(key)
+        lower = str(key).lower()
+        if lower in {"l1", "l1_locks"} or str(key) in l1_keys:
+            raise EngineError(
+                "L1_OVERRIDE_FORBIDDEN",
+                f"Overriding L1 invariant '{full_key}' is strictly forbidden.",
+                {"key": full_key},
+            )
+        if isinstance(val, dict):
+            _check_for_l1_keys(val, l1_keys, full_key)
+
+
+def load_preset(
+    profile_id: str = "consulting-async",
+    override_path: str | Path | None = None,
+    allowed_roots: list[Path] | None = None,
+) -> dict[str, Any]:
+    """Load SSOT preset + patterns + L1 locks and apply validated L2-L5 overrides."""
+    if not profile_id or not isinstance(profile_id, str) or not _PROFILE_ID_RE.match(profile_id):
+        raise EngineError("INVALID_PATH", f"Invalid preset profile_id: {profile_id!r}")
+    pdir = _presets_dir()
+    l1_doc = yaml.safe_load((pdir / "l1_locks.yaml").read_text(encoding="utf-8")) or {}
+    l1_locks = l1_doc.get("l1_locks", {})
+
+    profiles_root = pdir / "profiles"
+    profile_file = resolve_contained_path(profiles_root / f"{profile_id}.yaml", [profiles_root])
+    if not profile_file.exists():
+        raise EngineError("UNKNOWN_PRESET_PROFILE", f"Unknown preset profile: {profile_id}")
+    profile = yaml.safe_load(profile_file.read_text(encoding="utf-8")) or {}
+
+    patterns_doc = yaml.safe_load((pdir / "slide_patterns.yaml").read_text(encoding="utf-8")) or {}
+
+    base_payload = {
+        "l1_locks": l1_locks,
+        "profile": profile,
+        "patterns": patterns_doc.get("patterns", []),
+        "charts": patterns_doc.get("charts", {}),
+    }
+    base_preset_hash = canonical_sha256(base_payload)
+
+    effective_profile = dict(profile)
+    applied_overrides: dict[str, Any] = {}
+
+    if override_path is not None:
+        roots = allowed_roots or [project_root(), Path.cwd()]
+        resolved_override = resolve_contained_path(override_path, roots)
+        if not resolved_override.exists():
+            raise EngineError("INVALID_PRESET_OVERRIDE", f"Override file not found: {resolved_override}")
+        raw_override = yaml.safe_load(resolved_override.read_text(encoding="utf-8"))
+        if raw_override is None:
+            raw_override = {}
+        if not isinstance(raw_override, dict):
+            raise EngineError("INVALID_PRESET_OVERRIDE", "preset_override.yaml must be a YAML mapping.")
+
+        l1_key_set = set(l1_locks.keys())
+        _check_for_l1_keys(raw_override, l1_key_set)
+
+        bounds = profile.get("override_bounds", {})
+        for key, val in raw_override.items():
+            if key not in bounds:
+                raise EngineError(
+                    "INVALID_PRESET_OVERRIDE",
+                    f"Unknown or non-overridable preset key: '{key}'",
+                    {"key": key, "allowed_keys": sorted(bounds.keys())},
+                )
+            spec = bounds[key]
+            if isinstance(spec, list) and len(spec) == 2 and all(isinstance(x, (int, float)) for x in spec):
+                if not isinstance(val, (int, float)) or isinstance(val, bool):
+                    raise EngineError("INVALID_PRESET_OVERRIDE", f"'{key}' must be numeric.")
+                lo, hi = spec[0], spec[1]
+                if val < lo or val > hi:
+                    raise EngineError(
+                        "INVALID_PRESET_OVERRIDE",
+                        f"'{key}'={val} is outside allowed bounds [{lo}, {hi}].",
+                        {"key": key, "value": val, "bounds": spec},
+                    )
+            elif isinstance(spec, list):
+                if val not in spec:
+                    raise EngineError(
+                        "INVALID_PRESET_OVERRIDE",
+                        f"'{key}'={val!r} must be one of {spec}.",
+                        {"key": key, "value": val, "allowed": spec},
+                    )
+            effective_profile[key] = val
+            applied_overrides[key] = val
+
+        if effective_profile["whitespace_min"] > effective_profile["whitespace_max"]:
+            raise EngineError(
+                "INVALID_PRESET_OVERRIDE",
+                "whitespace_min cannot exceed whitespace_max.",
+            )
+
+    effective_payload = {
+        "l1_locks": l1_locks,
+        "profile": effective_profile,
+        "patterns": patterns_doc.get("patterns", []),
+        "charts": patterns_doc.get("charts", {}),
+    }
+    effective_preset_hash = canonical_sha256(effective_payload)
+
+    return {
+        "profile_id": profile_id,
+        "l1_locks": l1_locks,
+        "profile": effective_profile,
+        "patterns": patterns_doc.get("patterns", []),
+        "charts": patterns_doc.get("charts", {}),
+        "applied_overrides": applied_overrides,
+        "base_preset_hash": base_preset_hash,
+        "effective_preset_hash": effective_preset_hash,
+    }

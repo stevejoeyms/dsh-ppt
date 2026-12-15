@@ -1,0 +1,29 @@
+profile_id: keynote-oral
+display_name: "现场口头宣讲（极简）"
+consumption_mode: oral_keynote
+default_task_type: decision
+scan_pattern: Z
+whitespace_min: 0.35
+whitespace_max: 0.50
+title_font_pt_min: 28
+title_font_pt_max: 36
+subtitle_font_pt_min: 18
+subtitle_font_pt_max: 22
+body_font_pt_min: 18
+body_font_pt_recommended: 20
+footnote_font_pt_min: 12
+footnote_font_pt_max: 14
+title_mode_default: action
+allow_action_title_exemption: true
+max_title_lines: 2
+max_rework_rounds: 2
+require_caliber_and_source: false
+require_status_badge_when_draft: true
+
+override_bounds:
+  whitespace_min: [0.30, 0.50]
+  whitespace_max: [0.35, 0.60]
+  body_font_pt_min: [16, 26]
+  max_rework_rounds: [1, 2]
+  default_task_type: ["decision", "analysis", "proposal", "explanatory"]
+  title_mode_default: ["action", "descriptive", "question"]

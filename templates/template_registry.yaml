@@ -1,0 +1,9 @@
+version: '1.0'
+templates:
+  corp-default:
+    alias: corp-default
+    tokens_hash: e6a3840019231c5164978a2b1605c85409bf3a1b9e1c0d82590b02db5fcf6488
+    default_theme: corp-navy
+    unique_layout_count: 11
+    anchor_a_svg: templates/corp-default/anchors/anchor_a.svg
+    anchor_b_svg: templates/corp-default/anchors/anchor_b.svg

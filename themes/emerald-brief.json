@@ -1,0 +1,26 @@
+{
+  "theme_id": "emerald-brief",
+  "display_name": "稳健松石绿（Emerald Brief）",
+  "color_slots": {
+    "bg": "#FFFFFF",
+    "surface": "#F3F7F5",
+    "text_primary": "#14261E",
+    "text_muted": "#465950",
+    "accent": "#0F5E46",
+    "ibcs_pos": "#166534",
+    "ibcs_neg": "#991B1B",
+    "ibcs_neutral": "#6B7280",
+    "series": ["#0F5E46", "#94A3B8", "#B45309", "#D1D5DB"]
+  },
+  "budget_ratio": {
+    "bg_neutral": 75,
+    "neutral": 20,
+    "accent": 5
+  },
+  "dual_encoding": {
+    "ibcs_pos_symbol": "+",
+    "ibcs_neg_symbol": "-",
+    "use_pattern_for_forecast": true,
+    "series_patterns_or_markers": true
+  }
+}

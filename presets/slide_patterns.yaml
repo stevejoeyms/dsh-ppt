@@ -1,0 +1,133 @@
+version: "1.0"
+patterns:
+  - id: P01_cover_scope_nav
+    category: structure
+    name: "封面 / 范围与导航页"
+    task: "明确主题、受众、日期、版本状态及 In-Scope vs Out-of-Scope"
+    relation: orientation
+    carrier: "母版固定封面/目录/导航框"
+    failure_boundary: "禁止缺 Out-of-Scope；目录页禁止塞满正文结论"
+  - id: P02_exec_summary
+    category: structure
+    name: "执行摘要页（Executive Summary）"
+    task: "顶部一句话核心主旨 + 下方 3-4 栏支撑论点"
+    relation: synthesis
+    carrier: "顶部主旨带 + 3-4 栏编号卡片"
+    failure_boundary: "每栏 <= 4-5 行；严禁写成无结论的目录"
+  - id: P03_chart_insight
+    category: consulting
+    name: "图表 + 精准洞察框"
+    task: "左 2/3 核心定量图表 + 右 1/3 洞察提炼"
+    relation: quantitative_evidence
+    carrier: "主图表 + Callout 洞察区"
+    failure_boundary: "Callout 必须指向具体柱子/折点，严禁笼统指整张图"
+  - id: P04_option_matrix
+    category: consulting
+    name: "多选项评估矩阵（2x2 / Harvey Ball）"
+    task: "方案比选与优先级排序"
+    relation: comparison
+    carrier: "2x2 矩阵或 Harvey Ball 评分表"
+    failure_boundary: "页脚必须明示圆点/评分阈值；超过 4 选项 x 7 标准必须拆页"
+  - id: P05_waterfall_bridge
+    category: consulting
+    name: "价值 / 成本瀑布桥专项页"
+    task: "起点基线到终点的增减闭环拆解"
+    relation: composition_delta
+    carrier: "全幅 Waterfall Bridge 图表"
+    failure_boundary: "杠杆 >= 6 项时单列此页；交叉口径必须单列 Overlap Adjustment"
+  - id: P06_issue_driver_tree
+    category: consulting
+    name: "问题树 / 驱动因素树"
+    task: "横向 MECE 拆解根因或财务公式分解"
+    relation: decomposition
+    carrier: "横向层级树（区分数学分解与假设因果）"
+    failure_boundary: "分支必须 MECE，禁止无逻辑堆砌"
+  - id: P07_strategy_house
+    category: consulting
+    name: "战略屋（Strategy House / Pillars）"
+    task: "愿景/北极星 + 3-5 支柱 + 使能地基"
+    relation: hierarchy
+    carrier: "屋顶 + 3-5 支柱 + 地基"
+    failure_boundary: "忌为凑三支柱强行拆并；须明确不做什么"
+  - id: P08_kpi_dashboard
+    category: consulting
+    name: "KPI 经营复盘看板"
+    task: "核心指标概览 + 深度归因"
+    relation: monitoring
+    carrier: "顶部 4-6 张大数字卡（含趋势/Sparkline）+ 下方归因面板"
+    failure_boundary: "严格限 4-6 卡；超过 6 卡必须改用降噪表格"
+  - id: P09_current_vs_target
+    category: consulting
+    name: "现状 vs 目标双栏对比"
+    task: "并列展示痛点与目标态/升级点"
+    relation: contrast
+    carrier: "严格横向对应的左右双栏"
+    failure_boundary: "左右维度必须一一对齐"
+  - id: P10_layered_architecture
+    category: consulting
+    name: "分层系统 / 业务架构图（C4）"
+    task: "按受众控抽象层级展示边界与依赖"
+    relation: architecture
+    carrier: "L1 上下文或 L2 容器/组件分层框图"
+    failure_boundary: "连线必须标注语义（数据流/控制流/依赖），严禁无意义箭头"
+  - id: P11_process_service_blueprint
+    category: consulting
+    name: "端到端流程 / 服务蓝图"
+    task: "展示核心流与前后台断点"
+    relation: process
+    carrier: "横向 4-5 步核心流 + 可见性线切分前后台"
+    failure_boundary: "超过 6 步需分段或拆页，标出断点与责任归属"
+  - id: P12_roadmap
+    category: consulting
+    name: "双模式路线图（Roadmap）"
+    task: "探索性 Now-Next-Later 或强日期泳道甘特"
+    relation: timeline
+    carrier: "Now-Next-Later 或三层里程碑轴/泳道甘特"
+    failure_boundary: "探索期禁用虚假精确日期；强日期割接必须标依赖与风险"
+  - id: P13_quote_evidence
+    category: consulting
+    name: "定性引语 + 定量证据双栏"
+    task: "具象体感与统计确信双重说服"
+    relation: triangulation
+    carrier: "左一线原话引语 + 右大样本统计图表"
+    failure_boundary: "拒绝无具体细节/成本数字的空泛引语"
+  - id: P14_concept_mechanism
+    category: explanatory
+    name: "概念 / 机制拆解页"
+    task: "一句话定义 + 原理示意图 + 类比/边界"
+    relation: explanation
+    carrier: "定义框 + 机制图 + 边界卡片"
+    failure_boundary: "禁止用未解释的新术语定义新概念"
+  - id: P15_annotated_walkthrough
+    category: explanatory
+    name: "标注截图 / 操作流页"
+    task: "真实界面截图 + 编号高亮与步骤说明"
+    relation: walkthrough
+    carrier: "截图区 + 编号高亮框 + 步骤列表"
+    failure_boundary: "编号必须与界面标注一一对应"
+  - id: P16_example_faq
+    category: explanatory
+    name: "完整示例 / FAQ 对照页"
+    task: "输入->处理->输出示例或误解 vs 正确对照"
+    relation: illustration
+    carrier: "端到端示例流或正误双栏"
+    failure_boundary: "示例数据须标注 Illustrative"
+
+charts:
+  tier1:
+    - { id: bar_horizontal_or_grouped, name: "水平条形 / 分组柱状图", engine_mode: native_chart }
+    - { id: line_max_4, name: "折线图（<=4 线）", engine_mode: native_chart }
+    - { id: stacked_max_5, name: "堆叠条形 / 柱状图（<=5 项）", engine_mode: native_chart }
+    - { id: waterfall, name: "瀑布图（Waterfall）", engine_mode: native_chart_or_svg }
+    - { id: scatter_bubble, name: "散点图 / 气泡图", engine_mode: native_chart }
+    - { id: clean_table, name: "降噪表格（左文右数去竖线）", engine_mode: native_table }
+  tier2:
+    - { id: small_multiples, name: "小倍图（Small Multiples）", engine_mode: native_svg }
+    - { id: slopegraph, name: "斜率图（Slopegraph）", engine_mode: native_svg }
+    - { id: diverging_bar_bullet, name: "发散条形 / 差异针图", engine_mode: native_svg }
+    - { id: heatmap_table, name: "热力表（Heatmap Table）", engine_mode: native_table }
+    - { id: funnel, name: "漏斗图（Funnel）", engine_mode: native_svg }
+    - { id: tornado_or_bullet, name: "龙卷风图 / 子弹图", engine_mode: native_svg }
+  tier3:
+    - { id: marimekko, name: "Marimekko（Mekko，<=5-6段/柱，全篇<=2张）", engine_mode: native_svg }
+    - { id: fan_or_boxplot, name: "扇形图 / 箱线图", engine_mode: native_svg }

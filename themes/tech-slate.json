@@ -1,0 +1,26 @@
+{
+  "theme_id": "tech-slate",
+  "display_name": "科技冷灰靛（Tech Slate Indigo）",
+  "color_slots": {
+    "bg": "#FFFFFF",
+    "surface": "#F5F7FA",
+    "text_primary": "#111827",
+    "text_muted": "#4B5563",
+    "accent": "#3730A3",
+    "ibcs_pos": "#047857",
+    "ibcs_neg": "#BE123C",
+    "ibcs_neutral": "#6B7280",
+    "series": ["#3730A3", "#9CA3AF", "#0E7490", "#D1D5DB"]
+  },
+  "budget_ratio": {
+    "bg_neutral": 75,
+    "neutral": 20,
+    "accent": 5
+  },
+  "dual_encoding": {
+    "ibcs_pos_symbol": "+",
+    "ibcs_neg_symbol": "-",
+    "use_pattern_for_forecast": true,
+    "series_patterns_or_markers": true
+  }
+}

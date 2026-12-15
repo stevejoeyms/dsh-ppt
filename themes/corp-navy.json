@@ -1,0 +1,26 @@
+{
+  "theme_id": "corp-navy",
+  "display_name": "企业深海蓝（Consulting Navy）",
+  "color_slots": {
+    "bg": "#FFFFFF",
+    "surface": "#F4F6F9",
+    "text_primary": "#1A202C",
+    "text_muted": "#4A5568",
+    "accent": "#1B4B8A",
+    "ibcs_pos": "#1E6F50",
+    "ibcs_neg": "#B83227",
+    "ibcs_neutral": "#718096",
+    "series": ["#1B4B8A", "#64748B", "#0F766E", "#CBD5E1"]
+  },
+  "budget_ratio": {
+    "bg_neutral": 75,
+    "neutral": 20,
+    "accent": 5
+  },
+  "dual_encoding": {
+    "ibcs_pos_symbol": "+",
+    "ibcs_neg_symbol": "-",
+    "use_pattern_for_forecast": true,
+    "series_patterns_or_markers": true
+  }
+}

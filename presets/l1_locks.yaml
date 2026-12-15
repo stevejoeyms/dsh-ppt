@@ -1,0 +1,22 @@
+version: "1.0"
+# L1 真实与边界底线（五层裁决栈最高层，任何 preset_override.yaml 均严禁覆盖）
+l1_locks:
+  allow_truncated_zero_baseline: false
+  allow_3d_charts: false
+  allow_dual_y_without_causality: false
+  max_pie_slices: 4
+  require_g1_tie_out: true
+  require_source_on_data_slides: true
+  require_grayscale_zero_loss: true
+  require_wcag_contrast: true
+  wcag_normal_text_min: 4.5
+  wcag_large_text_min: 3.0
+  max_rework_rounds_ceiling: 2
+  banned_charts:
+    - 3d_bar
+    - 3d_column
+    - 3d_pie
+    - radar
+    - spider
+    - decorative_gauge
+    - pie_over_4_slices

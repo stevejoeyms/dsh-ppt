@@ -1,0 +1,29 @@
+profile_id: consulting-async
+display_name: "咨询异步自阅读（主力）"
+consumption_mode: async_read
+default_task_type: proposal
+scan_pattern: F
+whitespace_min: 0.15
+whitespace_max: 0.25
+title_font_pt_min: 18
+title_font_pt_max: 22
+subtitle_font_pt_min: 12
+subtitle_font_pt_max: 14
+body_font_pt_min: 9
+body_font_pt_recommended: 11
+footnote_font_pt_min: 7
+footnote_font_pt_max: 8
+title_mode_default: action
+allow_action_title_exemption: true
+max_title_lines: 2
+max_rework_rounds: 2
+require_caliber_and_source: true
+require_status_badge_when_draft: true
+
+override_bounds:
+  whitespace_min: [0.15, 0.35]
+  whitespace_max: [0.20, 0.50]
+  body_font_pt_min: [9, 18]
+  max_rework_rounds: [1, 2]
+  default_task_type: ["decision", "analysis", "proposal", "explanatory"]
+  title_mode_default: ["action", "descriptive", "question"]

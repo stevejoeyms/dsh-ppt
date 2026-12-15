@@ -1,0 +1,139 @@
+alias: corp-default
+raw_layout_count: 11
+unique_layout_count: 11
+layouts:
+- layout_id: m0_l0
+  name: Title Slide
+  master_index: 0
+  layout_index: 0
+  placeholder_roles:
+  - center_title (3)
+  - subtitle (4)
+  - date (16)
+  - footer (15)
+  - slide_number (13)
+  mapped_pattern: P01_cover_scope_nav
+  tier: core
+- layout_id: m0_l1
+  name: Title and Content
+  master_index: 0
+  layout_index: 1
+  placeholder_roles:
+  - title (1)
+  - object (7)
+  - date (16)
+  - footer (15)
+  - slide_number (13)
+  mapped_pattern: P02_exec_summary
+  tier: core
+- layout_id: m0_l2
+  name: Section Header
+  master_index: 0
+  layout_index: 2
+  placeholder_roles:
+  - title (1)
+  - body (2)
+  - date (16)
+  - footer (15)
+  - slide_number (13)
+  mapped_pattern: P01_cover_scope_nav
+  tier: core
+- layout_id: m0_l3
+  name: Two Content
+  master_index: 0
+  layout_index: 3
+  placeholder_roles:
+  - title (1)
+  - object (7)
+  - object (7)
+  - date (16)
+  - footer (15)
+  - slide_number (13)
+  mapped_pattern: P09_current_vs_target
+  tier: core
+- layout_id: m0_l4
+  name: Comparison
+  master_index: 0
+  layout_index: 4
+  placeholder_roles:
+  - title (1)
+  - body (2)
+  - object (7)
+  - body (2)
+  - object (7)
+  - date (16)
+  - footer (15)
+  - slide_number (13)
+  mapped_pattern: P09_current_vs_target
+  tier: core
+- layout_id: m0_l5
+  name: Title Only
+  master_index: 0
+  layout_index: 5
+  placeholder_roles:
+  - title (1)
+  - date (16)
+  - footer (15)
+  - slide_number (13)
+  mapped_pattern: P14_concept_mechanism
+  tier: long_tail
+- layout_id: m0_l6
+  name: Blank
+  master_index: 0
+  layout_index: 6
+  placeholder_roles:
+  - date (16)
+  - footer (15)
+  - slide_number (13)
+  mapped_pattern: P02_exec_summary
+  tier: core
+- layout_id: m0_l7
+  name: Content with Caption
+  master_index: 0
+  layout_index: 7
+  placeholder_roles:
+  - title (1)
+  - object (7)
+  - body (2)
+  - date (16)
+  - footer (15)
+  - slide_number (13)
+  mapped_pattern: P02_exec_summary
+  tier: core
+- layout_id: m0_l8
+  name: Picture with Caption
+  master_index: 0
+  layout_index: 8
+  placeholder_roles:
+  - title (1)
+  - picture (18)
+  - body (2)
+  - date (16)
+  - footer (15)
+  - slide_number (13)
+  mapped_pattern: P14_concept_mechanism
+  tier: long_tail
+- layout_id: m0_l9
+  name: Title and Vertical Text
+  master_index: 0
+  layout_index: 9
+  placeholder_roles:
+  - title (1)
+  - body (2)
+  - date (16)
+  - footer (15)
+  - slide_number (13)
+  mapped_pattern: P14_concept_mechanism
+  tier: long_tail
+- layout_id: m0_l10
+  name: Vertical Title and Text
+  master_index: 0
+  layout_index: 10
+  placeholder_roles:
+  - title (1)
+  - body (2)
+  - date (16)
+  - footer (15)
+  - slide_number (13)
+  mapped_pattern: P14_concept_mechanism
+  tier: long_tail
