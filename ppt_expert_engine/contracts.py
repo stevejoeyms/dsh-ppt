@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -9,8 +10,40 @@ from typing import Any
 from .distill import load_registry, resolve_template_dir
 from .errors import EngineError
 from .preset_loader import list_presets, load_preset
-from .security import atomic_write_json, canonical_sha256, project_root, resolve_contained_path
+from .security import (
+    atomic_write_json,
+    canonical_sha256,
+    project_root,
+    resolve_writable_workspace_path,
+)
 from .theme_validator import list_themes, load_and_validate_theme
+
+
+def _verify_template_assets(alias: str, entry: dict[str, Any], tdir: Path) -> dict[str, Any]:
+    tokens_path = tdir / "tokens.json"
+    if not tokens_path.exists():
+        raise EngineError("TEMPLATE_CORRUPT", f"Missing tokens.json in {tdir}")
+    tokens = json.loads(tokens_path.read_text(encoding="utf-8"))
+    immutable_keys = ("schema_version", "alias", "canvas", "grid", "zones_6", "typography", "color_slot_schema", "anchors_policy_version")
+    immutable = {k: tokens[k] for k in immutable_keys if k in tokens}
+    recomputed = canonical_sha256(immutable)
+    if recomputed != tokens.get("tokens_hash") or tokens.get("tokens_hash") != entry.get("tokens_hash"):
+        raise EngineError("TEMPLATE_CORRUPT", f"tokens_hash mismatch for template '{alias}'.")
+    expected_hashes = entry.get("asset_hashes") or {}
+    file_map = {
+        "clean_template_sha256": tdir / "clean_template.pptx",
+        "layout_catalog_sha256": tdir / "layout_catalog.yaml",
+        "anchor_a_sha256": tdir / "anchors" / "anchor_a.svg",
+        "anchor_b_sha256": tdir / "anchors" / "anchor_b.svg",
+    }
+    for key, fpath in file_map.items():
+        if not fpath.is_file():
+            raise EngineError("TEMPLATE_CORRUPT", f"Missing template asset '{fpath.name}' for '{alias}'.")
+        if key in expected_hashes:
+            actual = hashlib.sha256(fpath.read_bytes()).hexdigest()
+            if actual != expected_hashes[key]:
+                raise EngineError("TEMPLATE_CORRUPT", f"Asset hash mismatch for '{alias}/{fpath.name}'.")
+    return tokens
 
 
 def list_assets() -> dict[str, Any]:
@@ -18,6 +51,12 @@ def list_assets() -> dict[str, Any]:
     reg = load_registry()
     templates = []
     for alias, entry in sorted(reg.get("templates", {}).items()):
+        valid = True
+        try:
+            tdir = resolve_template_dir(alias)
+            _verify_template_assets(alias, entry, tdir)
+        except EngineError:
+            valid = False
         templates.append(
             {
                 "alias": alias,
@@ -26,10 +65,12 @@ def list_assets() -> dict[str, Any]:
                 "unique_layout_count": entry.get("unique_layout_count"),
                 "anchor_a_svg": entry.get("anchor_a_svg"),
                 "anchor_b_svg": entry.get("anchor_b_svg"),
+                "valid": valid,
             }
         )
     return {
         "ok": True,
+        "engine_root": str(project_root()),
         "presets": list_presets(),
         "themes": list_themes(),
         "templates": templates,
@@ -49,10 +90,8 @@ def freeze_contract(
     allowed = [project_root(), ws_root]
 
     tdir = resolve_template_dir(template_alias)
-    tokens_path = tdir / "tokens.json"
-    if not tokens_path.exists():
-        raise EngineError("TEMPLATE_CORRUPT", f"Missing tokens.json in {tdir}")
-    tokens = json.loads(tokens_path.read_text(encoding="utf-8"))
+    reg_entry = load_registry().get("templates", {}).get(template_alias, {})
+    tokens = _verify_template_assets(template_alias, reg_entry, tdir)
 
     preset = load_preset(preset_id, override_path=override_path, allowed_roots=allowed)
 
@@ -95,11 +134,11 @@ def freeze_contract(
     contract = {**contract_body, "contract_sha256": contract_sha256}
 
     if output_path is not None:
-        out_file = resolve_contained_path(output_path, allowed)
+        out_file = resolve_writable_workspace_path(output_path, ws_root)
     else:
-        out_file = resolve_contained_path(
+        out_file = resolve_writable_workspace_path(
             ws_root / f"design_contract.{theme['theme_id']}.json",
-            allowed,
+            ws_root,
         )
 
     atomic_write_json(out_file, contract)

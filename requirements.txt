@@ -1,0 +1,6 @@
+defusedxml==0.7.1
+lxml==6.2.1
+pillow==13.0.0
+python-pptx==1.0.2
+PyYAML==6.0.5
+xlsxwriter==3.3.6

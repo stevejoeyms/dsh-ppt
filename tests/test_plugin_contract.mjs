@@ -117,3 +117,78 @@ test("5. Broken pythonBin returns HOST_EXEC_FAILED", async () => {
   assert.equal(res.ok, false);
   assert.equal(res.error_code, "HOST_EXEC_FAILED");
 });
+
+test("6. Hardened plugin contract: ALLOWED_COMMANDS, engines.dsh, macOS Resources, --host-workspace rejection, and SKILL.md byte-parity", async () => {
+  assert.ok(plugin.ALLOWED_COMMANDS.includes("get-asset"));
+  assert.ok(plugin.ALLOWED_COMMANDS.includes("unpack-roundtrip"));
+
+  const pkgPath = path.join(repoRoot, "plugins", "ppt-expert", "package.json");
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+  assert.match(pkg.engines?.dsh ?? "", />=0\.3\.0-rc\.1/);
+
+  // macOS Contents/Resources/ candidate in discoverPythonCandidates
+  const tmpApp = fs.mkdtempSync(path.join(os.tmpdir(), "ppt-expert-macos-"));
+  try {
+    const macosBin = path.join(tmpApp, "DSH.app", "Contents", "MacOS", "node");
+    const resourcesPy = path.join(
+      tmpApp,
+      "DSH.app",
+      "Contents",
+      "Resources",
+      "runtime",
+      "primary-runtime",
+      "dependencies",
+      "python",
+      "bin",
+      "python3"
+    );
+    fs.mkdirSync(path.dirname(macosBin), { recursive: true });
+    fs.mkdirSync(path.dirname(resourcesPy), { recursive: true });
+    fs.writeFileSync(macosBin, "", "utf8");
+    fs.writeFileSync(resourcesPy, "", "utf8");
+
+    const candidates = plugin.discoverPythonCandidates({}, { DSH_NODE_EXECUTABLE: macosBin }, "darwin");
+    assert.ok(
+      candidates.includes(resourcesPy),
+      `Expected macOS Resources python candidate ${resourcesPy} in ${JSON.stringify(candidates)}`
+    );
+  } finally {
+    fs.rmSync(tmpApp, { recursive: true, force: true });
+  }
+
+  // --host-workspace rejection in args
+  const registered = [];
+  plugin.apply(
+    { tools: { register: t => registered.push(t) } },
+    { workspaceRoot: repoRoot }
+  );
+  const tool = registered[0];
+  const hostWsRes = await tool.execute({
+    command: "list-assets",
+    args: ["--host-workspace", "/tmp"],
+  });
+  assert.equal(hostWsRes.ok, false);
+  assert.equal(hostWsRes.error_code, "INVALID_ARGUMENTS");
+
+  // Byte-parity between .dsh/skills/ppt-expert/SKILL.md and plugins/ppt-expert/skills/ppt-expert/SKILL.md
+  const dshSkill = fs.readFileSync(path.join(repoRoot, ".dsh", "skills", "ppt-expert", "SKILL.md"));
+  const pluginSkill = fs.readFileSync(path.join(repoRoot, "plugins", "ppt-expert", "skills", "ppt-expert", "SKILL.md"));
+  assert.equal(Buffer.compare(dshSkill, pluginSkill), 0, "Expected byte-parity between .dsh and plugin SKILL.md");
+});
+
+test("7. Host workspace containment rejects caller workspaceRoot outside host root with INVALID_PATH", async () => {
+  const registered = [];
+  plugin.apply(
+    { tools: { register: t => registered.push(t) } },
+    { workspaceRoot: "/tmp/host" }
+  );
+  const tool = registered[0];
+
+  const res = await tool.execute({
+    command: "list-assets",
+    args: [],
+    workspaceRoot: "/tmp/other",
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.error_code, "INVALID_PATH");
+});

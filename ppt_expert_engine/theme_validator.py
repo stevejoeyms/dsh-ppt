@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -42,7 +43,7 @@ def _parse_hex(color: Any, slot: str) -> tuple[int, int, int]:
 
 def _srgb_channel(c: int) -> float:
     s = c / 255.0
-    return s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4
+    return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
 
 
 def relative_luminance(rgb: tuple[int, int, int]) -> float:
@@ -96,15 +97,19 @@ def normalize_theme_data(raw: dict[str, Any]) -> dict[str, Any]:
             _parse_hex(slots[k], k)
             norm_slots[k] = slots[k].strip().upper()
 
+    theme_id = str(raw.get("theme_id", "")).strip()
+    if not theme_id or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", theme_id):
+        raise EngineError(
+            "THEME_VALIDATION_FAILED",
+            f"Invalid or missing 'theme_id': {theme_id!r}",
+        )
     norm = {
-        "theme_id": str(raw.get("theme_id", "")).strip(),
+        "theme_id": theme_id,
         "display_name": str(raw.get("display_name", "")).strip(),
         "color_slots": norm_slots,
         "budget_ratio": raw.get("budget_ratio", {}),
         "dual_encoding": raw.get("dual_encoding", {}),
     }
-    if not norm["theme_id"]:
-        raise EngineError("THEME_VALIDATION_FAILED", "Missing 'theme_id'.")
     return norm
 
 
@@ -124,9 +129,14 @@ def validate_theme_dict(raw: dict[str, Any]) -> dict[str, Any]:
         bg_n = budget.get("bg_neutral")
         neu = budget.get("neutral")
         acc = budget.get("accent")
-        if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (bg_n, neu, acc)):
-            errors.append("budget_ratio must contain numeric bg_neutral, neutral, accent.")
+        if not all(
+            isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x))
+            for x in (bg_n, neu, acc)
+        ):
+            errors.append("budget_ratio must contain finite numeric bg_neutral, neutral, accent.")
         else:
+            if any(x < 0 or x > 100 for x in (bg_n, neu, acc)):
+                errors.append("75-20-5 violation: budget_ratio components must each be within [0, 100].")
             if bg_n < 75:
                 errors.append(f"75-20-5 violation: bg_neutral={bg_n} < 75.")
             if neu > 25:
@@ -151,8 +161,14 @@ def validate_theme_dict(raw: dict[str, Any]) -> dict[str, Any]:
         errors.append(f"WCAG large/UI fail: accent on bg = {cr_accent_bg:.2f}:1 (< 3.0:1).")
 
     # 3. BT.709 grayscale distinguishability + dual encoding
-    has_ibcs_dual = bool(dual.get("ibcs_pos_symbol")) and bool(dual.get("ibcs_neg_symbol")) and (
-        dual.get("ibcs_pos_symbol") != dual.get("ibcs_neg_symbol")
+    pos_sym = dual.get("ibcs_pos_symbol")
+    neg_sym = dual.get("ibcs_neg_symbol")
+    has_ibcs_dual = (
+        isinstance(pos_sym, str)
+        and isinstance(neg_sym, str)
+        and bool(pos_sym.strip())
+        and bool(neg_sym.strip())
+        and pos_sym.strip() != neg_sym.strip()
     )
     pos_neg_delta = abs(bt709_luma_255(rgb["ibcs_pos"]) - bt709_luma_255(rgb["ibcs_neg"]))
     if pos_neg_delta < 12.0 and not has_ibcs_dual:
@@ -160,7 +176,10 @@ def validate_theme_dict(raw: dict[str, Any]) -> dict[str, Any]:
             f"Grayscale fail: ibcs_pos vs ibcs_neg luma delta={pos_neg_delta:.1f} < 12 without dual encoding."
         )
 
-    has_series_dual = bool(dual.get("series_patterns_or_markers"))
+    raw_series_dual = dual.get("series_patterns_or_markers", False)
+    if not isinstance(raw_series_dual, bool):
+        errors.append("dual_encoding.series_patterns_or_markers must be a strict boolean.")
+    has_series_dual = raw_series_dual is True
     for i in range(len(series_rgb) - 1):
         delta = abs(bt709_luma_255(series_rgb[i]) - bt709_luma_255(series_rgb[i + 1]))
         if delta < 12.0 and not has_series_dual:
@@ -223,6 +242,9 @@ def list_themes() -> list[dict[str, Any]]:
                 "accent": t["color_slots"]["accent"],
                 "bg": t["color_slots"]["bg"],
                 "surface": t["color_slots"]["surface"],
+                "ibcs_pos": t["color_slots"]["ibcs_pos"],
+                "ibcs_neg": t["color_slots"]["ibcs_neg"],
+                "series": t["color_slots"]["series"],
                 "theme_sha256": res["theme_sha256"],
             }
         )

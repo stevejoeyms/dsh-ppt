@@ -6,12 +6,17 @@ import { promisify } from "node:util";
 
 const run = promisify(execFile);
 const pkgRoot = realpathSync(fileURLToPath(new URL(".", import.meta.url)));
-const engineRoot = existsSync(path.join(pkgRoot, "ppt_expert_engine"))
-  ? pkgRoot
-  : path.resolve(pkgRoot, "../..");
+
+function resolveEngineRoot(env = process.env) {
+  if (env.PPT_EXPERT_ENGINE_ROOT && existsSync(path.join(env.PPT_EXPERT_ENGINE_ROOT, "ppt_expert_engine"))) {
+    return path.resolve(env.PPT_EXPERT_ENGINE_ROOT);
+  }
+  return existsSync(path.join(pkgRoot, "ppt_expert_engine")) ? pkgRoot : path.resolve(pkgRoot, "../..");
+}
 
 export const ALLOWED_COMMANDS = [
   "list-assets",
+  "get-asset",
   "validate-theme",
   "distill",
   "freeze-contract",
@@ -23,6 +28,7 @@ export const ALLOWED_COMMANDS = [
   "qa-lint",
   "build-pptx",
   "qa-gate",
+  "unpack-roundtrip",
   "apply-review-patch",
 ];
 
@@ -30,6 +36,7 @@ export const name = "ppt-expert";
 export const inject = { tools: { required: false } };
 
 export function discoverPythonCandidates(config = {}, env = process.env, platform = process.platform) {
+  const engineRoot = resolveEngineRoot(env);
   const candidates = [];
   if (config.pythonBin) candidates.push(config.pythonBin);
   if (env.PPT_EXPERT_PYTHON) candidates.push(env.PPT_EXPERT_PYTHON);
@@ -40,16 +47,22 @@ export function discoverPythonCandidates(config = {}, env = process.env, platfor
   if (existsSync(venvPy)) candidates.push(venvPy);
 
   const hostDir = path.dirname(env.DSH_NODE_EXECUTABLE || process.execPath);
-  const dshPy =
+  const dshCandidates =
     platform === "win32"
-      ? path.join(hostDir, "resources/runtime/primary-runtime/dependencies/python/python.exe")
-      : path.join(hostDir, "resources/runtime/primary-runtime/dependencies/python/bin/python3");
-  if (existsSync(dshPy)) candidates.push(dshPy);
+      ? [path.join(hostDir, "resources/runtime/primary-runtime/dependencies/python/python.exe")]
+      : [
+          path.resolve(hostDir, "../Resources/runtime/primary-runtime/dependencies/python/bin/python3"),
+          path.join(hostDir, "resources/runtime/primary-runtime/dependencies/python/bin/python3"),
+        ];
+  for (const p of dshCandidates) {
+    if (existsSync(p)) candidates.push(p);
+  }
   candidates.push(platform === "win32" ? "python" : "python3");
   return candidates;
 }
 
 export function buildRuntimeEnv(env = process.env) {
+  const engineRoot = resolveEngineRoot(env);
   const paths = [engineRoot];
   if (env.PYTHONPATH) paths.push(env.PYTHONPATH);
   return {
@@ -67,21 +80,9 @@ function stderrTail(error, limit = 600) {
   return text.split(/\r?\n/).filter(line => line.trim()).slice(-6).join("\n").slice(-limit);
 }
 
-async function resolveWorkingPython(config = {}, env = process.env, platform = process.platform) {
-  if (config.pythonBin) {
-    const ok = await preflightPython(config.pythonBin, env);
-    if (!ok) return null;
-    return config.pythonBin;
-  }
-  for (const cand of discoverPythonCandidates(config, env, platform)) {
-    if (await preflightPython(cand, env)) return cand;
-  }
-  return null;
-}
-
 async function preflightPython(pythonBin, env = process.env) {
   try {
-    await run(pythonBin, ["-c", "import defusedxml, yaml, pptx"], {
+    await run(pythonBin, ["-c", "import defusedxml, yaml, pptx, ppt_expert_engine"], {
       shell: false,
       windowsHide: true,
       timeout: 8000,
@@ -93,7 +94,17 @@ async function preflightPython(pythonBin, env = process.env) {
   }
 }
 
-export async function runEngineCli({ pythonBin, workspaceRoot, command, args = [] } = {}) {
+async function resolveWorkingPython(config = {}, env = process.env, platform = process.platform) {
+  if (config.pythonBin) {
+    return (await preflightPython(config.pythonBin, env)) ? config.pythonBin : null;
+  }
+  for (const cand of discoverPythonCandidates(config, env, platform)) {
+    if (await preflightPython(cand, env)) return cand;
+  }
+  return null;
+}
+
+export async function runEngineCli({ pythonBin, workspaceRoot, hostWorkspace, command, args = [] } = {}) {
   if (!ALLOWED_COMMANDS.includes(command) || !Array.isArray(args) || args.some(a => typeof a !== "string")) {
     return {
       ok: false,
@@ -101,17 +112,35 @@ export async function runEngineCli({ pythonBin, workspaceRoot, command, args = [
       message: `Disallowed or invalid command: ${String(command)}`,
     };
   }
+  if (args.includes("--host-workspace")) {
+    return {
+      ok: false,
+      error_code: "INVALID_ARGUMENTS",
+      message: "Caller cannot override --host-workspace.",
+    };
+  }
   const py = await resolveWorkingPython(pythonBin ? { pythonBin } : {});
   if (!py) {
     return {
       ok: false,
       error_code: "HOST_EXEC_FAILED",
-      message: "No Python runtime with defusedxml, PyYAML, and python-pptx is available.",
+      message: "No Python runtime with defusedxml, PyYAML, python-pptx, and ppt_expert_engine is available.",
     };
   }
-  const cwd = workspaceRoot || process.cwd();
+  const rawAuth = path.resolve(hostWorkspace || workspaceRoot || process.cwd());
+  const authRoot = existsSync(rawAuth) ? realpathSync(rawAuth) : rawAuth;
+  const rawCwd = path.resolve(workspaceRoot || authRoot);
+  const cwd = existsSync(rawCwd) ? realpathSync(rawCwd) : rawCwd;
+  const rel = path.relative(authRoot, cwd);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    return {
+      ok: false,
+      error_code: "INVALID_PATH",
+      message: `Requested workspaceRoot escapes host-authorized root: ${cwd}`,
+    };
+  }
   try {
-    const res = await run(py, ["-m", "ppt_expert_engine.cli", command, ...args], {
+    const res = await run(py, ["-m", "ppt_expert_engine.cli", "--host-workspace", authRoot, command, ...args], {
       shell: false,
       cwd,
       windowsHide: true,
@@ -140,10 +169,10 @@ export async function runEngineCli({ pythonBin, workspaceRoot, command, args = [
 
 export function apply(ctx, config = {}) {
   if (typeof ctx?.tools?.register !== "function") return;
-  const defaultWs = config.workspaceRoot || process.cwd();
+  const hostWs = path.resolve(config.workspaceRoot || process.cwd());
   ctx.tools.register({
     name: "ppt_expert_exec",
-    description: "Execute a deterministic Presentation Expert command (distill, plan, lint, build-pptx, qa-gate, patch).",
+    description: "Execute a deterministic Presentation Expert command (list-assets, get-asset, distill, plan, lint, build-pptx, qa-gate, unpack-roundtrip, patch).",
     parameters: {
       type: "object",
       required: ["command"],
@@ -156,7 +185,8 @@ export function apply(ctx, config = {}) {
     execute: ({ command, args = [], workspaceRoot } = {}) =>
       runEngineCli({
         pythonBin: config.pythonBin,
-        workspaceRoot: workspaceRoot || defaultWs,
+        hostWorkspace: hostWs,
+        workspaceRoot: workspaceRoot || hostWs,
         command,
         args,
       }),

@@ -12,6 +12,27 @@ layouts:
   - date (16)
   - footer (15)
   - slide_number (13)
+  placeholder_boxes:
+  - - 7
+    - 21
+    - 78
+    - 15
+  - - 14
+    - 39
+    - 64
+    - 18
+  - - 5
+    - 64
+    - 21
+    - 4
+  - - 31
+    - 64
+    - 29
+    - 4
+  - - 66
+    - 64
+    - 21
+    - 4
   mapped_pattern: P01_cover_scope_nav
   tier: core
 - layout_id: m0_l1
@@ -24,6 +45,27 @@ layouts:
   - date (16)
   - footer (15)
   - slide_number (13)
+  placeholder_boxes:
+  - - 5
+    - 3
+    - 82
+    - 11
+  - - 5
+    - 16
+    - 82
+    - 45
+  - - 5
+    - 64
+    - 21
+    - 4
+  - - 31
+    - 64
+    - 29
+    - 4
+  - - 66
+    - 64
+    - 21
+    - 4
   mapped_pattern: P02_exec_summary
   tier: core
 - layout_id: m0_l2
@@ -36,6 +78,27 @@ layouts:
   - date (16)
   - footer (15)
   - slide_number (13)
+  placeholder_boxes:
+  - - 7
+    - 44
+    - 78
+    - 14
+  - - 7
+    - 29
+    - 78
+    - 15
+  - - 5
+    - 64
+    - 21
+    - 4
+  - - 31
+    - 64
+    - 29
+    - 4
+  - - 66
+    - 64
+    - 21
+    - 4
   mapped_pattern: P01_cover_scope_nav
   tier: core
 - layout_id: m0_l3
@@ -49,6 +112,31 @@ layouts:
   - date (16)
   - footer (15)
   - slide_number (13)
+  placeholder_boxes:
+  - - 5
+    - 3
+    - 82
+    - 11
+  - - 5
+    - 16
+    - 40
+    - 45
+  - - 46
+    - 16
+    - 40
+    - 45
+  - - 5
+    - 64
+    - 21
+    - 4
+  - - 31
+    - 64
+    - 29
+    - 4
+  - - 66
+    - 64
+    - 21
+    - 4
   mapped_pattern: P09_current_vs_target
   tier: core
 - layout_id: m0_l4
@@ -64,6 +152,39 @@ layouts:
   - date (16)
   - footer (15)
   - slide_number (13)
+  placeholder_boxes:
+  - - 5
+    - 3
+    - 82
+    - 11
+  - - 5
+    - 15
+    - 40
+    - 6
+  - - 5
+    - 22
+    - 40
+    - 40
+  - - 46
+    - 15
+    - 40
+    - 6
+  - - 46
+    - 22
+    - 40
+    - 40
+  - - 5
+    - 64
+    - 21
+    - 4
+  - - 31
+    - 64
+    - 29
+    - 4
+  - - 66
+    - 64
+    - 21
+    - 4
   mapped_pattern: P09_current_vs_target
   tier: core
 - layout_id: m0_l5
@@ -75,6 +196,23 @@ layouts:
   - date (16)
   - footer (15)
   - slide_number (13)
+  placeholder_boxes:
+  - - 5
+    - 3
+    - 82
+    - 11
+  - - 5
+    - 64
+    - 21
+    - 4
+  - - 31
+    - 64
+    - 29
+    - 4
+  - - 66
+    - 64
+    - 21
+    - 4
   mapped_pattern: P14_concept_mechanism
   tier: long_tail
 - layout_id: m0_l6
@@ -85,6 +223,19 @@ layouts:
   - date (16)
   - footer (15)
   - slide_number (13)
+  placeholder_boxes:
+  - - 5
+    - 64
+    - 21
+    - 4
+  - - 31
+    - 64
+    - 29
+    - 4
+  - - 66
+    - 64
+    - 21
+    - 4
   mapped_pattern: P02_exec_summary
   tier: core
 - layout_id: m0_l7
@@ -98,6 +249,31 @@ layouts:
   - date (16)
   - footer (15)
   - slide_number (13)
+  placeholder_boxes:
+  - - 5
+    - 3
+    - 30
+    - 12
+  - - 36
+    - 3
+    - 51
+    - 59
+  - - 5
+    - 14
+    - 30
+    - 47
+  - - 5
+    - 64
+    - 21
+    - 4
+  - - 31
+    - 64
+    - 29
+    - 4
+  - - 66
+    - 64
+    - 21
+    - 4
   mapped_pattern: P02_exec_summary
   tier: core
 - layout_id: m0_l8
@@ -111,6 +287,31 @@ layouts:
   - date (16)
   - footer (15)
   - slide_number (13)
+  placeholder_boxes:
+  - - 18
+    - 48
+    - 55
+    - 6
+  - - 18
+    - 6
+    - 55
+    - 41
+  - - 18
+    - 54
+    - 55
+    - 8
+  - - 5
+    - 64
+    - 21
+    - 4
+  - - 31
+    - 64
+    - 29
+    - 4
+  - - 66
+    - 64
+    - 21
+    - 4
   mapped_pattern: P14_concept_mechanism
   tier: long_tail
 - layout_id: m0_l9
@@ -123,6 +324,27 @@ layouts:
   - date (16)
   - footer (15)
   - slide_number (13)
+  placeholder_boxes:
+  - - 5
+    - 3
+    - 82
+    - 11
+  - - 5
+    - 16
+    - 82
+    - 45
+  - - 5
+    - 64
+    - 21
+    - 4
+  - - 31
+    - 64
+    - 29
+    - 4
+  - - 66
+    - 64
+    - 21
+    - 4
   mapped_pattern: P14_concept_mechanism
   tier: long_tail
 - layout_id: m0_l10
@@ -135,5 +357,26 @@ layouts:
   - date (16)
   - footer (15)
   - slide_number (13)
+  placeholder_boxes:
+  - - 66
+    - 3
+    - 21
+    - 59
+  - - 5
+    - 3
+    - 60
+    - 59
+  - - 5
+    - 64
+    - 21
+    - 4
+  - - 31
+    - 64
+    - 29
+    - 4
+  - - 66
+    - 64
+    - 21
+    - 4
   mapped_pattern: P14_concept_mechanism
   tier: long_tail

@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dsh-ppt-expert"
+version = "0.1.0"
+description = "DSH Presentation Expert engine wrapping ppt-master with L1-locked presets, multi-client themes, template distillation, and deterministic QA."
+requires-python = ">=3.11"
+dependencies = [
+    "defusedxml==0.7.1",
+    "lxml==6.2.1",
+    "pillow==13.0.0",
+    "python-pptx==1.0.2",
+    "PyYAML==6.0.5",
+    "xlsxwriter==3.3.6",
+]
+
+[project.scripts]
+ppt-expert-cli = "ppt_expert_engine.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["ppt_expert_engine*"]

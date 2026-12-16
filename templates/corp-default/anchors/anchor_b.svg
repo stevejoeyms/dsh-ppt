@@ -30,7 +30,7 @@
     <text x="930" y="260" font-family="Arial, Microsoft YaHei, sans-serif" font-size="18" font-weight="bold" fill="#1E6F50">+84</text>
     <rect x="1260" y="216" width="580" height="720" rx="8" fill="#F4F6F9" stroke="#CBD5E1" stroke-width="1" />
     <text x="1296" y="276" font-family="Arial, Microsoft YaHei, sans-serif" font-size="22" font-weight="bold" fill="#1B4B8A">Key Insight Callout</text>
-    <text x="1296" y="330" font-family="Arial, Microsoft YaHei, sans-serif" font-size="18" fill="#1A202C">Direct callout targets bar Q4 (+84) above 0-baseline.</text>
+    <text x="1296" y="330" font-family="Arial, Microsoft YaHei, sans-serif" font-size="18" fill="#1A202C">Direct callout highlights Q4 (+84).</text>
   </g>
   <g id="zone_footer_source" data-pptx-bounds="80,1018,1760,38">
     <text x="80" y="1040" font-family="Arial, Microsoft YaHei, sans-serif" font-size="13" fill="#64748B">1. Zero-baseline preserved. Source: Synthetic Benchmark Dataset</text>

@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
 import re
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
 
 from .contracts import freeze_contract
 from .errors import EngineError
@@ -18,6 +30,7 @@ from .security import (
     parse_xml_safe,
     project_root,
     resolve_contained_path,
+    resolve_writable_workspace_path,
 )
 
 _ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{1,64}$")
@@ -33,12 +46,170 @@ def _validate_id(val: str, label: str) -> str:
     return val
 
 
-def run_dir_for(workspace_root: str | Path, run_id: str) -> Path:
+def run_dir_for(workspace_root: str | Path, run_id: str, *, create: bool = True) -> Path:
     _validate_id(run_id, "run_id")
-    ws = Path(workspace_root).resolve()
-    runs_root = ws / ".ppt-expert" / "runs"
-    runs_root.mkdir(parents=True, exist_ok=True)
-    return resolve_contained_path(runs_root / run_id, [runs_root])
+    ws = resolve_writable_workspace_path(workspace_root, Path(workspace_root).resolve())
+    dot_dir = ws / ".ppt-expert"
+    if dot_dir.exists() or dot_dir.is_symlink():
+        resolve_writable_workspace_path(dot_dir, ws)
+    runs_root = dot_dir / "runs"
+    if runs_root.exists() or runs_root.is_symlink():
+        resolve_writable_workspace_path(runs_root, ws)
+    target = resolve_writable_workspace_path(runs_root / run_id, ws)
+    if create:
+        runs_root.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+_RUN_LOCK_STATE = threading.local()
+
+
+@contextlib.contextmanager
+def run_lock(rdir: Path) -> Iterator[None]:
+    """Serialize mutating operations on a single run directory (reentrant within thread)."""
+    rdir.mkdir(parents=True, exist_ok=True)
+    key = os.path.realpath(str(rdir))
+    depths: dict[str, int] = getattr(_RUN_LOCK_STATE, "depths", None)
+    if depths is None:
+        depths = {}
+        _RUN_LOCK_STATE.depths = depths
+    depth = depths.get(key, 0)
+    if depth > 0:
+        depths[key] = depth + 1
+        try:
+            yield
+        finally:
+            depths[key] = depth
+        return
+
+    lock_path = rdir / ".run.lock"
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        elif msvcrt is not None:  # pragma: no cover - Windows interprocess lock
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        depths[key] = 1
+        try:
+            yield
+        finally:
+            depths.pop(key, None)
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            elif msvcrt is not None:  # pragma: no cover - Windows interprocess lock
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def canonical_plan_sha256(plan_doc: dict[str, Any]) -> str:
+    body = {k: v for k, v in plan_doc.items() if k != "confirmed_at"}
+    return canonical_sha256(body)
+
+
+def validate_plan_schema(plan_data: Any) -> list[dict[str, Any]]:
+    if not isinstance(plan_data, dict):
+        raise EngineError("INVALID_PLAN", "Plan must be a JSON object.")
+    oos = plan_data.get("out_of_scope")
+    if not isinstance(oos, list) or not any(isinstance(x, str) and x.strip() for x in oos):
+        raise EngineError("INVALID_PLAN", "storyline_plan must include non-empty out_of_scope items.")
+    slides = plan_data.get("slides")
+    if not isinstance(slides, list) or len(slides) == 0:
+        raise EngineError("INVALID_PLAN", "storyline_plan must include at least one slide.")
+    seen_ids: set[str] = set()
+    for idx, sl in enumerate(slides):
+        if not isinstance(sl, dict) or not sl.get("slide_id") or not sl.get("title"):
+            raise EngineError("INVALID_PLAN", f"Slide entry #{idx} requires slide_id and title.")
+        sid = _validate_id(str(sl["slide_id"]), "slide_id")
+        if sid in seen_ids:
+            raise EngineError("INVALID_PLAN", f"Duplicate slide_id in plan: {sid}")
+        seen_ids.add(sid)
+        if "seq" in sl:
+            seq = sl["seq"]
+            if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
+                raise EngineError("INVALID_PLAN", f"Slide '{sid}' seq must be a positive integer.")
+    return slides
+
+
+def invalidate_build_state(rdir: Path, state: dict[str, Any]) -> None:
+    """Invalidate build manifest and prior QA certification whenever authoring inputs change."""
+    state["qa_passed"] = False
+    state.pop("last_build_manifest_sha256", None)
+    bm_path = rdir / "build_manifest.json"
+    if bm_path.exists():
+        try:
+            bm = json.loads(bm_path.read_text(encoding="utf-8"))
+        except Exception:
+            bm = {}
+        bm["stale"] = True
+        bm["invalidated_at"] = _utc_now()
+        atomic_write_json(bm_path, bm)
+    qa_path = rdir / "qa_report.json"
+    if qa_path.exists():
+        try:
+            qa = json.loads(qa_path.read_text(encoding="utf-8"))
+        except Exception:
+            qa = {}
+        qa["ok"] = False
+        qa["stale"] = True
+        qa["status"] = "STALE"
+        atomic_write_json(qa_path, qa)
+
+
+def get_run_details(workspace_root: str | Path, run_id: str) -> dict[str, Any]:
+    """Read-only run state + artifact summary for V1 CLI and V2 UI."""
+    rdir = run_dir_for(workspace_root, run_id, create=False)
+    state = load_run_state(rdir)
+    out: dict[str, Any] = {"ok": True, **state}
+    for key, fname in (
+        ("storyline_plan", "storyline_plan.json"),
+        ("build_manifest", "build_manifest.json"),
+        ("qa_report", "qa_report.json"),
+        ("review_patch_request", "review_patch_request.json"),
+    ):
+        fpath = rdir / fname
+        if fpath.is_file():
+            try:
+                out[key] = json.loads(fpath.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+    return out
+
+
+def resolve_active_slides(rdir: Path, state: dict[str, Any], plan_doc: dict[str, Any]) -> list[tuple[str, Path]]:
+    """Return ordered [(slide_id, svg_path)] for the currently authoritative revision."""
+    ordered_plan = sorted(
+        plan_doc.get("slides", []),
+        key=lambda s: (s.get("seq", 999), s["slide_id"]),
+    )
+    mode = state.get("authoritative_mode", "svg_authored")
+    if mode == "pptx_roundtrip":
+        rt_dir_raw = state.get("active_roundtrip_dir")
+        if not rt_dir_raw:
+            raise EngineError("BUILD_FAILED", "Active roundtrip directory is missing from run_state.json.")
+        rt_dir = resolve_contained_path(rt_dir_raw, [rdir])
+        authoring_dir = rt_dir / "authoring-svg-flat"
+        if not authoring_dir.is_dir():
+            raise EngineError("BUILD_FAILED", f"Missing roundtrip authoring directory: {authoring_dir}")
+        rt_svgs = sorted(authoring_dir.glob("slide_*.svg"))
+        if len(rt_svgs) != len(ordered_plan):
+            raise EngineError(
+                "BUILD_FAILED",
+                f"Roundtrip slide count ({len(rt_svgs)}) != confirmed plan count ({len(ordered_plan)}).",
+            )
+        return [(sl["slide_id"], svg_p) for sl, svg_p in zip(ordered_plan, rt_svgs)]
+
+    pairs: list[tuple[str, Path]] = []
+    for sl in ordered_plan:
+        sid = sl["slide_id"]
+        svg_p = rdir / "pages" / sid / "slide.svg"
+        if not svg_p.is_file():
+            raise EngineError("BUILD_FAILED", f"Missing compiled slide SVG for '{sid}': {svg_p}")
+        pairs.append((sid, svg_p))
+    return pairs
 
 
 def load_run_state(rdir: Path) -> dict[str, Any]:
@@ -136,6 +307,8 @@ def init_run(
         "schema_version": "1.0",
         "run_id": run_id,
         "stage": "frozen",
+        "authoritative_mode": "svg_authored",
+        "revision": 1,
         "rework_round": 0,
         "template_alias": template_alias,
         "preset_id": preset_id,
@@ -156,37 +329,35 @@ def save_plan(
     caller_op_id: str | None = None,
 ) -> dict[str, Any]:
     rdir = run_dir_for(workspace_root, run_id)
-    state = load_run_state(rdir)
-    verify_contract_integrity(rdir)
+    with run_lock(rdir):
+        state = load_run_state(rdir)
+        if state.get("stage") == "needs_human":
+            raise EngineError(
+                "REWORK_CAP_EXCEEDED",
+                "Run is in 'needs_human' state; ordinary plan edits cannot clear the circuit breaker.",
+            )
+        verify_contract_integrity(rdir)
 
-    cached = _check_idempotency(state, "save-plan", caller_op_id, plan_data)
-    if cached is not None:
-        return cached
+        cached = _check_idempotency(state, "save-plan", caller_op_id, plan_data)
+        if cached is not None:
+            return cached
 
-    if not isinstance(plan_data, dict):
-        raise EngineError("INVALID_PLAN", "Plan must be a JSON object.")
-    oos = plan_data.get("out_of_scope")
-    if not isinstance(oos, list) or not any(isinstance(x, str) and x.strip() for x in oos):
-        raise EngineError("INVALID_PLAN", "storyline_plan must include non-empty out_of_scope items.")
-    slides = plan_data.get("slides")
-    if not isinstance(slides, list) or len(slides) == 0:
-        raise EngineError("INVALID_PLAN", "storyline_plan must include at least one slide.")
-    for idx, sl in enumerate(slides):
-        if not isinstance(sl, dict) or not sl.get("slide_id") or not sl.get("title"):
-            raise EngineError("INVALID_PLAN", f"Slide entry #{idx} requires slide_id and title.")
-        _validate_id(str(sl["slide_id"]), "slide_id")
+        slides = validate_plan_schema(plan_data)
 
-    plan_doc = {
-        **plan_data,
-        "contract_sha256": state["contract_sha256"],
-        "confirmed_at": None,
-    }
-    atomic_write_json(rdir / "storyline_plan.json", plan_doc)
-    state["stage"] = "planned"
-    result = {"ok": True, "run_id": run_id, "slide_count": len(slides), "confirmed": False}
-    _record_idempotency(state, "save-plan", caller_op_id, plan_data, result)
-    save_run_state(rdir, state)
-    return result
+        plan_doc = {
+            **plan_data,
+            "contract_sha256": state["contract_sha256"],
+            "confirmed_at": None,
+        }
+        atomic_write_json(rdir / "storyline_plan.json", plan_doc)
+        state["stage"] = "planned"
+        state["plan_generation"] = int(state.get("plan_generation", 0)) + 1
+        state.pop("confirmed_plan_sha256", None)
+        invalidate_build_state(rdir, state)
+        result = {"ok": True, "run_id": run_id, "slide_count": len(slides), "confirmed": False}
+        _record_idempotency(state, "save-plan", caller_op_id, plan_data, result)
+        save_run_state(rdir, state)
+        return result
 
 
 def confirm_plan(
@@ -195,48 +366,80 @@ def confirm_plan(
     caller_op_id: str | None = None,
 ) -> dict[str, Any]:
     rdir = run_dir_for(workspace_root, run_id)
-    state = load_run_state(rdir)
-    verify_contract_integrity(rdir)
+    with run_lock(rdir):
+        state = load_run_state(rdir)
+        if state.get("stage") == "needs_human":
+            raise EngineError(
+                "REWORK_CAP_EXCEEDED",
+                "Run is in 'needs_human' state; plan reconfirmation cannot clear the circuit breaker.",
+            )
+        verify_contract_integrity(rdir)
 
-    payload = {"run_id": run_id, "contract_sha256": state["contract_sha256"]}
-    cached = _check_idempotency(state, "confirm-plan", caller_op_id, payload)
-    if cached is not None:
-        return cached
+        plan_path = rdir / "storyline_plan.json"
+        if not plan_path.exists():
+            raise EngineError("INVALID_PLAN", "Cannot confirm missing storyline_plan.json.")
+        plan_doc = json.loads(plan_path.read_text(encoding="utf-8"))
+        validate_plan_schema(plan_doc)
+        if plan_doc.get("contract_sha256") != state.get("contract_sha256"):
+            raise EngineError("CONTRACT_DRIFT", "storyline_plan.json contract_sha256 does not match run contract.")
+        plan_sha = canonical_plan_sha256(plan_doc)
 
-    plan_path = rdir / "storyline_plan.json"
-    if not plan_path.exists():
-        raise EngineError("INVALID_PLAN", "Cannot confirm missing storyline_plan.json.")
-    plan_doc = json.loads(plan_path.read_text(encoding="utf-8"))
-    oos = plan_doc.get("out_of_scope")
-    if not isinstance(oos, list) or not any(isinstance(x, str) and x.strip() for x in oos):
-        raise EngineError("INVALID_PLAN", "out_of_scope must be non-empty before confirmation.")
+        payload = {
+            "run_id": run_id,
+            "contract_sha256": state["contract_sha256"],
+            "plan_sha256": plan_sha,
+            "plan_generation": int(state.get("plan_generation", 0)),
+        }
+        cached = _check_idempotency(state, "confirm-plan", caller_op_id, payload)
+        if cached is not None:
+            return cached
 
-    if not plan_doc.get("confirmed_at"):
-        plan_doc["confirmed_at"] = _utc_now()
-        atomic_write_json(plan_path, plan_doc)
+        if not plan_doc.get("confirmed_at"):
+            plan_doc["confirmed_at"] = _utc_now()
+            atomic_write_json(plan_path, plan_doc)
 
-    state["stage"] = "confirmed"
-    result = {
-        "ok": True,
-        "run_id": run_id,
-        "confirmed_at": plan_doc["confirmed_at"],
-        "slide_count": len(plan_doc.get("slides", [])),
-    }
-    _record_idempotency(state, "confirm-plan", caller_op_id, payload, result)
-    save_run_state(rdir, state)
-    return result
+        state["stage"] = "confirmed"
+        state["confirmed_plan_sha256"] = plan_sha
+        result = {
+            "ok": True,
+            "run_id": run_id,
+            "confirmed_at": plan_doc["confirmed_at"],
+            "confirmed_plan_sha256": plan_sha,
+            "slide_count": len(plan_doc.get("slides", [])),
+        }
+        _record_idempotency(state, "confirm-plan", caller_op_id, payload, result)
+        save_run_state(rdir, state)
+        return result
 
 
-def require_confirmed_plan(rdir: Path) -> dict[str, Any]:
+def require_confirmed_plan(
+    rdir: Path,
+    state: dict[str, Any] | None = None,
+    *,
+    check_circuit_breaker: bool = False,
+) -> dict[str, Any]:
+    active_state = state if state is not None else load_run_state(rdir)
+    if check_circuit_breaker and active_state.get("stage") == "needs_human":
+        raise EngineError(
+            "REWORK_CAP_EXCEEDED",
+            "Run is in 'needs_human' state after hitting the rework cap; manual intervention is required.",
+        )
     plan_path = rdir / "storyline_plan.json"
     if not plan_path.exists():
         raise EngineError("PLAN_NOT_CONFIRMED", "storyline_plan.json does not exist.")
     plan_doc = json.loads(plan_path.read_text(encoding="utf-8"))
     if not plan_doc.get("confirmed_at"):
         raise EngineError("PLAN_NOT_CONFIRMED", "Storyline plan has not been confirmed.")
-    oos = plan_doc.get("out_of_scope")
-    if not isinstance(oos, list) or not any(isinstance(x, str) and x.strip() for x in oos):
-        raise EngineError("INVALID_PLAN", "out_of_scope is empty.")
+    validate_plan_schema(plan_doc)
+    if plan_doc.get("contract_sha256") != active_state.get("contract_sha256"):
+        raise EngineError("CONTRACT_DRIFT", "storyline_plan.json contract_sha256 mismatch.")
+    expected_plan_sha = active_state.get("confirmed_plan_sha256")
+    actual_plan_sha = canonical_plan_sha256(plan_doc)
+    if not expected_plan_sha or expected_plan_sha != actual_plan_sha:
+        raise EngineError(
+            "PLAN_NOT_CONFIRMED",
+            "storyline_plan.json was modified after confirmation or lacks confirmed digest.",
+        )
     return plan_doc
 
 
@@ -249,27 +452,35 @@ def compile_slide(
 ) -> dict[str, Any]:
     _validate_id(slide_id, "slide_id")
     rdir = run_dir_for(workspace_root, run_id)
-    state = load_run_state(rdir)
-    verify_contract_integrity(rdir)
-    plan_doc = require_confirmed_plan(rdir)
+    with run_lock(rdir):
+        state = load_run_state(rdir)
+        verify_contract_integrity(rdir)
+        plan_doc = require_confirmed_plan(rdir, state, check_circuit_breaker=True)
+        if state.get("authoritative_mode") == "pptx_roundtrip":
+            raise EngineError(
+                "REVISION_CONFLICT",
+                "Cannot call compile-slide after transitioning to pptx_roundtrip revision; use apply-review-patch --roundtrip.",
+            )
 
-    declared_ids = {s["slide_id"] for s in plan_doc.get("slides", [])}
-    if slide_id not in declared_ids:
-        raise EngineError("UNKNOWN_SLIDE_ID", f"Slide '{slide_id}' is not in confirmed storyline_plan.json.")
+        declared_ids = {s["slide_id"] for s in plan_doc.get("slides", [])}
+        if slide_id not in declared_ids:
+            raise EngineError("UNKNOWN_SLIDE_ID", f"Slide '{slide_id}' is not in confirmed storyline_plan.json.")
 
-    ws = Path(workspace_root).resolve()
-    src_path = resolve_contained_path(svg_source, [ws, project_root()])
-    svg_text = src_path.read_text(encoding="utf-8")
-    parse_xml_safe(svg_text)
+        ws = Path(workspace_root).resolve()
+        src_path = resolve_contained_path(svg_source, [ws, project_root()])
+        svg_text = src_path.read_text(encoding="utf-8")
+        parse_xml_safe(svg_text)
 
-    pdir = rdir / "pages" / slide_id
-    pdir.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(pdir / "slide.svg", svg_text)
-    if spec_data is not None:
-        atomic_write_json(pdir / "spec.json", spec_data)
-    svg_sha = hashlib.sha256(svg_text.encode("utf-8")).hexdigest()
-    atomic_write_json(pdir / "meta.json", {"slide_id": slide_id, "svg_sha256": svg_sha})
+        pdir = rdir / "pages" / slide_id
+        pdir.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(pdir / "slide.svg", svg_text)
+        if spec_data is not None:
+            atomic_write_json(pdir / "spec.json", spec_data)
+        svg_sha = hashlib.sha256(svg_text.encode("utf-8")).hexdigest()
+        atomic_write_json(pdir / "meta.json", {"slide_id": slide_id, "svg_sha256": svg_sha})
 
-    state["stage"] = "producing"
-    save_run_state(rdir, state)
-    return {"ok": True, "slide_id": slide_id, "svg_sha256": svg_sha, "page_dir": str(pdir)}
+        state["stage"] = "producing"
+        state["revision"] = int(state.get("revision", 1)) + 1
+        invalidate_build_state(rdir, state)
+        save_run_state(rdir, state)
+        return {"ok": True, "slide_id": slide_id, "svg_sha256": svg_sha, "page_dir": str(pdir)}

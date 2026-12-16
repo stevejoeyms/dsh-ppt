@@ -6,18 +6,20 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from .compiler import build_pptx
 from .contracts import freeze_contract, list_assets
 from .distill import distill_template
 from .errors import EngineError
-from .patcher import apply_review_patch
+from .patcher import apply_review_patch, unpack_roundtrip
 from .qa_lint import lint_post_pptx, lint_pre_svgs, run_qa_gate
+from .security import project_root, resolve_contained_path
 from .theme_validator import load_and_validate_theme
 from .workflow import (
     compile_slide,
     confirm_plan,
+    get_run_details,
     init_run,
     load_run_state,
     run_dir_for,
@@ -26,18 +28,54 @@ from .workflow import (
 )
 
 
-def _read_json_arg(path_or_json: str) -> dict | list:
-    p = Path(path_or_json)
-    if p.exists() and p.is_file():
-        return json.loads(p.read_text(encoding="utf-8"))
-    return json.loads(path_or_json)
+def _read_json_arg(path_or_json: str, allowed_roots: list[Path]) -> Any:
+    stripped = path_or_json.lstrip()
+    if stripped.startswith(("{", "[")):
+        try:
+            return json.loads(path_or_json)
+        except json.JSONDecodeError as exc:
+            raise EngineError("INVALID_JSON", f"Malformed inline JSON argument: {exc}") from exc
+    resolved = resolve_contained_path(path_or_json, allowed_roots)
+    if not resolved.is_file():
+        raise EngineError("INVALID_PATH", f"JSON file not found: {path_or_json}")
+    try:
+        return json.loads(resolved.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise EngineError("INVALID_JSON", f"Malformed JSON file '{resolved.name}': {exc}") from exc
+
+
+def _resolve_workspace(raw_ws: str | None, host_ws: str | None) -> Path:
+    if host_ws:
+        host_resolved = Path(host_ws).resolve()
+        if raw_ws and raw_ws != ".":
+            cand = Path(raw_ws).resolve()
+            if cand != host_resolved:
+                try:
+                    cand.relative_to(host_resolved)
+                except ValueError as exc:
+                    raise EngineError(
+                        "INVALID_PATH",
+                        f"Requested workspace '{raw_ws}' escapes host-authorized root '{host_resolved}'.",
+                    ) from exc
+            return cand
+        return host_resolved
+    return Path(raw_ws or ".").resolve()
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:  # noqa: D401
+        raise EngineError("INVALID_ARGUMENTS", message)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="ppt-expert", description="DSH PPT Expert Engine CLI")
+    parser = _JsonArgumentParser(prog="ppt-expert", description="DSH PPT Expert Engine CLI")
+    parser.add_argument("--host-workspace", default=None, help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("list-assets", help="List presets, themes, and registered templates")
+
+    ga = sub.add_parser("get-asset", help="Read an approved preset/theme/template asset inside engine_root")
+    ga.add_argument("--path", required=True, help="Relative path under engine_root (e.g., presets/storyline_blueprints.md)")
 
     vt = sub.add_parser("validate-theme", help="Validate a theme JSON against WCAG/75-20-5/IBCS")
     vt.add_argument("theme", help="Theme ID or path to theme JSON")
@@ -63,7 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
     ir.add_argument("--preset", default="consulting-async")
     ir.add_argument("--override", default=None)
 
-    gs = sub.add_parser("get-run-state", help="Read run_state.json for a run")
+    gs = sub.add_parser("get-run-state", help="Read run_state.json and artifact summaries for a run")
     gs.add_argument("--workspace", required=True)
     gs.add_argument("--run-id", required=True)
 
@@ -99,6 +137,11 @@ def build_parser() -> argparse.ArgumentParser:
     qg.add_argument("--workspace", required=True)
     qg.add_argument("--run-id", required=True)
 
+    ur = sub.add_parser("unpack-roundtrip", help="Unpack a PPTX into .review/unpack/authoring-svg-flat/")
+    ur.add_argument("--workspace", required=True)
+    ur.add_argument("--run-id", required=True)
+    ur.add_argument("--source-pptx", default=None)
+
     ap = sub.add_parser("apply-review-patch", help="Apply targeted slide patch (max 2 rework rounds)")
     ap.add_argument("--workspace", required=True)
     ap.add_argument("--run-id", required=True)
@@ -112,26 +155,39 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
     try:
+        args = parser.parse_args(argv)
+        host_ws = getattr(args, "host_workspace", None)
+        eng_root = project_root()
+
         if args.command == "list-assets":
             res = list_assets()
+        elif args.command == "get-asset":
+            allowed_asset_roots = [eng_root / "presets", eng_root / "themes", eng_root / "templates"]
+            asset_path = resolve_contained_path(eng_root / args.path, allowed_asset_roots)
+            if not asset_path.is_file():
+                raise EngineError("INVALID_PATH", f"Asset not found: {args.path}")
+            res = {"ok": True, "path": args.path, "content": asset_path.read_text(encoding="utf-8")}
         elif args.command == "validate-theme":
-            res = {"ok": True, **load_and_validate_theme(args.theme)}
+            ws_roots = [eng_root, Path(host_ws).resolve() if host_ws else Path.cwd().resolve()]
+            res = {"ok": True, **load_and_validate_theme(args.theme, allowed_roots=ws_roots)}
         elif args.command == "distill":
-            res = distill_template(args.source_pptx, alias=args.alias, force=args.force)
+            ws_roots = [eng_root, Path(host_ws).resolve() if host_ws else Path.cwd().resolve()]
+            res = distill_template(args.source_pptx, alias=args.alias, force=args.force, allowed_roots=ws_roots)
         elif args.command == "freeze-contract":
+            ws = _resolve_workspace(args.workspace, host_ws)
             res = freeze_contract(
                 template_alias=args.template,
                 theme_id=args.theme,
                 preset_id=args.preset,
                 override_path=args.override,
                 output_path=args.output,
-                workspace_root=args.workspace,
+                workspace_root=ws,
             )
         elif args.command == "init-run":
+            ws = _resolve_workspace(args.workspace, host_ws)
             res = init_run(
-                workspace_root=args.workspace,
+                workspace_root=ws,
                 run_id=args.run_id,
                 template_alias=args.template,
                 theme_id=args.theme,
@@ -139,20 +195,27 @@ def main(argv: Sequence[str] | None = None) -> int:
                 override_path=args.override,
             )
         elif args.command == "get-run-state":
-            rdir = run_dir_for(args.workspace, args.run_id)
-            res = {"ok": True, "state": load_run_state(rdir)}
+            ws = _resolve_workspace(args.workspace, host_ws)
+            details = get_run_details(ws, args.run_id)
+            res = {"ok": True, "state": details, **{k: v for k, v in details.items() if k != "ok"}}
         elif args.command == "save-plan":
-            res = save_plan(args.workspace, args.run_id, _read_json_arg(args.plan), caller_op_id=args.op_id)
+            ws = _resolve_workspace(args.workspace, host_ws)
+            plan_obj = _read_json_arg(args.plan, [ws, eng_root])
+            res = save_plan(ws, args.run_id, plan_obj, caller_op_id=args.op_id)
         elif args.command == "confirm-plan":
-            res = confirm_plan(args.workspace, args.run_id, caller_op_id=args.op_id)
+            ws = _resolve_workspace(args.workspace, host_ws)
+            res = confirm_plan(ws, args.run_id, caller_op_id=args.op_id)
         elif args.command == "compile-slide":
-            res = compile_slide(args.workspace, args.run_id, args.slide_id, args.svg)
+            ws = _resolve_workspace(args.workspace, host_ws)
+            res = compile_slide(ws, args.run_id, args.slide_id, args.svg)
         elif args.command == "qa-lint":
-            rdir = run_dir_for(args.workspace, args.run_id)
+            ws = _resolve_workspace(args.workspace, host_ws)
+            rdir = run_dir_for(ws, args.run_id, create=False)
+            allowed = [ws, eng_root]
             if args.stage == "pre":
                 contract = verify_contract_integrity(rdir)
                 if args.target:
-                    svgs = [Path(args.target)]
+                    svgs = [resolve_contained_path(args.target, allowed)]
                 else:
                     svgs = sorted((rdir / "pages").glob("*/slide.svg"))
                 res = lint_pre_svgs(svgs, contract)
@@ -160,18 +223,27 @@ def main(argv: Sequence[str] | None = None) -> int:
                     raise EngineError("PRE_GATE_FAILED", "qa-lint --stage pre failed.", res)
             else:
                 state = load_run_state(rdir)
-                target_pptx = Path(args.target) if args.target else Path(state.get("export_pptx", rdir / "exports" / f"{args.run_id}.pptx"))
+                if args.target:
+                    target_pptx = resolve_contained_path(args.target, allowed)
+                else:
+                    target_pptx = Path(state.get("export_pptx", rdir / "exports" / f"{args.run_id}.pptx"))
                 res = lint_post_pptx(target_pptx)
                 if not res["ok"]:
                     raise EngineError("POST_GATE_FAILED", "qa-lint --stage post failed.", res)
         elif args.command == "build-pptx":
-            res = build_pptx(args.workspace, args.run_id, output_pptx=args.output)
+            ws = _resolve_workspace(args.workspace, host_ws)
+            res = build_pptx(ws, args.run_id, output_pptx=args.output)
         elif args.command == "qa-gate":
-            res = run_qa_gate(args.workspace, args.run_id)
+            ws = _resolve_workspace(args.workspace, host_ws)
+            res = run_qa_gate(ws, args.run_id)
+        elif args.command == "unpack-roundtrip":
+            ws = _resolve_workspace(args.workspace, host_ws)
+            res = unpack_roundtrip(ws, args.run_id, source_pptx=args.source_pptx)
         elif args.command == "apply-review-patch":
-            patches = _read_json_arg(args.patches)
+            ws = _resolve_workspace(args.workspace, host_ws)
+            patches = _read_json_arg(args.patches, [ws, eng_root])
             res = apply_review_patch(
-                args.workspace,
+                ws,
                 args.run_id,
                 patches,
                 caller_op_id=args.op_id,
@@ -180,9 +252,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         else:
             raise EngineError("UNKNOWN_COMMAND", f"Unknown command: {args.command}")
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        print(json.dumps(res, ensure_ascii=False, indent=2, allow_nan=False))
         return 0
     except EngineError as err:
+        print(json.dumps(err.to_dict(), ensure_ascii=False, indent=2))
+        return 2
+    except Exception as exc:
+        err = EngineError("INTERNAL_ERROR", f"Unexpected engine error: {exc}")
         print(json.dumps(err.to_dict(), ensure_ascii=False, indent=2))
         return 2
 

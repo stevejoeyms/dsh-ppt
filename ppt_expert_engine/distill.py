@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -36,6 +37,10 @@ FONT_FALLBACK_MAP: dict[str, dict[str, str]] = {
     "simhei": {"latin": "Arial", "ea_win": "SimHei", "ea_mac": "Heiti SC"},
     "calibri": {"latin": "Arial", "ea_win": "Microsoft YaHei", "ea_mac": "PingFang SC"},
     "arial": {"latin": "Arial", "ea_win": "Microsoft YaHei", "ea_mac": "PingFang SC"},
+    "segoe ui": {"latin": "Arial", "ea_win": "Microsoft YaHei", "ea_mac": "PingFang SC"},
+    "simsun": {"latin": "Arial", "ea_win": "SimSun", "ea_mac": "Songti SC"},
+    "dengxian": {"latin": "Arial", "ea_win": "DengXian", "ea_mac": "PingFang SC"},
+    "微软雅黑": {"latin": "Arial", "ea_win": "Microsoft YaHei", "ea_mac": "PingFang SC"},
 }
 
 DEFAULT_ZONES_6 = {
@@ -106,12 +111,18 @@ def _extract_observed_fonts(prs: Presentation) -> list[str]:
                 for p in shape.text_frame.paragraphs:
                     if p.font.name:
                         fonts.add(p.font.name)
+                    for run in p.runs:
+                        if run.font.name:
+                            fonts.add(run.font.name)
     for slide in prs.slides:
         for shape in slide.shapes:
             if shape.has_text_frame:
                 for p in shape.text_frame.paragraphs:
                     if p.font.name:
                         fonts.add(p.font.name)
+                    for run in p.runs:
+                        if run.font.name:
+                            fonts.add(run.font.name)
     return sorted(fonts)
 
 
@@ -133,7 +144,7 @@ def _build_safe_font_stack(observed: list[str]) -> dict[str, Any]:
 
 
 def _catalog_layouts(prs: Presentation) -> tuple[list[dict[str, Any]], int]:
-    """Deduplicate layouts by (master_idx, placeholder_roles, quantized_bbox)."""
+    """Deduplicate layouts by (master_idx, sorted((role, idx, quantized_bbox)...))."""
     seen: set[tuple[Any, ...]] = set()
     catalog: list[dict[str, Any]] = []
     total_raw = 0
@@ -141,19 +152,21 @@ def _catalog_layouts(prs: Presentation) -> tuple[list[dict[str, Any]], int]:
         for l_idx, layout in enumerate(master.slide_layouts):
             total_raw += 1
             roles: list[str] = []
-            qboxes: list[tuple[int, int, int, int]] = []
+            ph_items: list[tuple[str, int, tuple[int, int, int, int]]] = []
+            qboxes: list[list[int]] = []
             for ph in layout.placeholders:
                 ph_type = str(ph.placeholder_format.type).split(".")[-1].lower()
-                roles.append(ph_type)
-                qboxes.append(
-                    (
-                        round((ph.left or 0) / 100000),
-                        round((ph.top or 0) / 100000),
-                        round((ph.width or 0) / 100000),
-                        round((ph.height or 0) / 100000),
-                    )
+                ph_idx = int(getattr(ph.placeholder_format, "idx", 0) or 0)
+                qbox = (
+                    round((ph.left or 0) / 100000),
+                    round((ph.top or 0) / 100000),
+                    round((ph.width or 0) / 100000),
+                    round((ph.height or 0) / 100000),
                 )
-            sig = (m_idx, tuple(sorted(roles)), tuple(sorted(qboxes)))
+                roles.append(ph_type)
+                ph_items.append((ph_type, ph_idx, qbox))
+                qboxes.append(list(qbox))
+            sig = (m_idx, tuple(sorted(ph_items)))
             if sig in seen:
                 continue
             seen.add(sig)
@@ -165,6 +178,7 @@ def _catalog_layouts(prs: Presentation) -> tuple[list[dict[str, Any]], int]:
                     "master_index": m_idx,
                     "layout_index": l_idx,
                     "placeholder_roles": roles,
+                    "placeholder_boxes": qboxes,
                     "mapped_pattern": pattern_id,
                     "tier": tier,
                 }
@@ -208,13 +222,13 @@ def _render_anchor_a_svg(tokens: dict[str, Any]) -> str:
   <g id="zone_canvas_body" data-pptx-bounds="{z['canvas_body']['x']},{z['canvas_body']['y']},{z['canvas_body']['w']},{z['canvas_body']['h']}">
     <rect x="80" y="216" width="560" height="720" rx="8" fill="#F4F6F9" stroke="#E2E8F0" stroke-width="1" />
     <text x="112" y="268" font-family="{ff}" font-size="22" font-weight="bold" fill="#1B4B8A">01. Dimension Alpha</text>
-    <text x="112" y="316" font-family="{ff}" font-size="18" fill="#1A202C">Primary evidence point with neutral phrasing.</text>
+    <text x="112" y="316" font-family="{ff}" font-size="18" fill="#1A202C">Primary evidence with neutral text.</text>
     <rect x="680" y="216" width="560" height="720" rx="8" fill="#F4F6F9" stroke="#E2E8F0" stroke-width="1" />
     <text x="712" y="268" font-family="{ff}" font-size="22" font-weight="bold" fill="#1B4B8A">02. Dimension Beta</text>
-    <text x="712" y="316" font-family="{ff}" font-size="18" fill="#1A202C">Secondary comparison item with balanced spacing.</text>
+    <text x="712" y="316" font-family="{ff}" font-size="18" fill="#1A202C">Balanced comparison with clean spacing.</text>
     <rect x="1280" y="216" width="560" height="720" rx="8" fill="#F4F6F9" stroke="#E2E8F0" stroke-width="1" />
     <text x="1312" y="268" font-family="{ff}" font-size="22" font-weight="bold" fill="#1B4B8A">03. Dimension Gamma</text>
-    <text x="1312" y="316" font-family="{ff}" font-size="18" fill="#1A202C">Third neutral pillar preserving 15-25% whitespace.</text>
+    <text x="1312" y="316" font-family="{ff}" font-size="18" fill="#1A202C">Third pillar keeps 15-25% whitespace.</text>
   </g>
   <g id="zone_footer_source" data-pptx-bounds="{z['footer_source']['x']},{z['footer_source']['y']},{z['footer_source']['w']},{z['footer_source']['h']}">
     <text x="{z['footer_source']['x']}" y="{z['footer_source']['y'] + 22}" font-family="{ff}" font-size="13" fill="#64748B">Note: Synthetic anchor only. Source: Internal Benchmark Model</text>
@@ -258,7 +272,7 @@ def _render_anchor_b_svg(tokens: dict[str, Any]) -> str:
     <text x="930" y="260" font-family="{ff}" font-size="18" font-weight="bold" fill="#1E6F50">+84</text>
     <rect x="1260" y="216" width="580" height="720" rx="8" fill="#F4F6F9" stroke="#CBD5E1" stroke-width="1" />
     <text x="1296" y="276" font-family="{ff}" font-size="22" font-weight="bold" fill="#1B4B8A">Key Insight Callout</text>
-    <text x="1296" y="330" font-family="{ff}" font-size="18" fill="#1A202C">Direct callout targets bar Q4 (+84) above 0-baseline.</text>
+    <text x="1296" y="330" font-family="{ff}" font-size="18" fill="#1A202C">Direct callout highlights Q4 (+84).</text>
   </g>
   <g id="zone_footer_source" data-pptx-bounds="{z['footer_source']['x']},{z['footer_source']['y']},{z['footer_source']['w']},{z['footer_source']['h']}">
     <text x="{z['footer_source']['x']}" y="{z['footer_source']['y'] + 22}" font-family="{ff}" font-size="13" fill="#64748B">1. Zero-baseline preserved. Source: Synthetic Benchmark Dataset</text>
@@ -336,6 +350,14 @@ def distill_template(
             prs = Presentation(str(src_path))
         except Exception as exc:
             raise EngineError("DISTILL_FAILED", f"Cannot open PPTX via python-pptx: {exc}") from exc
+
+        sw = int(getattr(prs, "slide_width", 0) or 0)
+        sh = int(getattr(prs, "slide_height", 0) or 0)
+        if sw <= 0 or sh <= 0 or abs((sw / sh) - (16.0 / 9.0)) > 0.03:
+            raise EngineError(
+                "UNSUPPORTED_ASPECT_RATIO",
+                f"Only 16:9 templates are supported by distillation (got {sw}x{sh} EMU).",
+            )
 
         observed_fonts = _extract_observed_fonts(prs)
         typography = _build_safe_font_stack(observed_fonts)
@@ -427,7 +449,7 @@ def distill_template(
         # Clean import_work from staging before template-mode check
         shutil.rmtree(import_dir, ignore_errors=True)
 
-        # Step 6: Validate anchors via ppt-master svg_quality_checker.py --template-mode
+        # Step 6: Validate anchors via ppt-master svg_quality_checker.py --template-mode + pre-lint
         qc_proc = run_ppt_master_script(
             "svg_quality_checker.py",
             [str(anchors_dir), "--template-mode", "--json"],
@@ -440,6 +462,29 @@ def distill_template(
                 "ppt-master svg_quality_checker --template-mode failed on distilled anchors.",
                 {"stdout": qc_proc.stdout.strip()[-400:], "stderr": qc_proc.stderr.strip()[-400:]},
             )
+        from .qa_lint import lint_pre_svgs
+
+        anchor_lint = lint_pre_svgs(
+            [anchors_dir / "anchor_a.svg", anchors_dir / "anchor_b.svg"],
+            {"zones_6": tokens_doc["zones_6"], "typography": tokens_doc["typography"]},
+            run_vendor_checker=False,
+        )
+        if not anchor_lint["ok"]:
+            raise EngineError(
+                "DISTILL_FAILED",
+                "Distilled anchors failed pre-lint checks.",
+                {"findings": anchor_lint["findings"]},
+            )
+
+        def _sha256_file(p: Path) -> str:
+            return hashlib.sha256(p.read_bytes()).hexdigest()
+
+        asset_hashes = {
+            "clean_template_sha256": _sha256_file(clean_pptx),
+            "layout_catalog_sha256": _sha256_file(staging_dir / "layout_catalog.yaml"),
+            "anchor_a_sha256": _sha256_file(anchors_dir / "anchor_a.svg"),
+            "anchor_b_sha256": _sha256_file(anchors_dir / "anchor_b.svg"),
+        }
 
         # Transactional swap + registry update with rollback on failure
         had_existing = target_dir.exists()
@@ -459,6 +504,7 @@ def distill_template(
                 "unique_layout_count": len(catalog),
                 "anchor_a_svg": f"templates/{alias}/anchors/anchor_a.svg",
                 "anchor_b_svg": f"templates/{alias}/anchors/anchor_b.svg",
+                "asset_hashes": asset_hashes,
             }
             atomic_write_yaml(registry_path(), reg)
         except Exception as exc:

@@ -7,3 +7,8 @@ templates:
     unique_layout_count: 11
     anchor_a_svg: templates/corp-default/anchors/anchor_a.svg
     anchor_b_svg: templates/corp-default/anchors/anchor_b.svg
+    asset_hashes:
+      clean_template_sha256: 315a271bc586d8d6335abede0ca79cf6960c15bfd8cf67e3edd430c8aeda464c
+      layout_catalog_sha256: 77af19d5c4af21243d81ce75c2fb6d1f4aec36b9428a4c0066e79ced4e4c8255
+      anchor_a_sha256: a09db3c189f228ee8f01d68ef79a7c32e42c4dc9248ff82ce5b412b893eae20d
+      anchor_b_sha256: e5b0c635e86ab069c75ff35a0978910152890bb1a2756260b635747014c28d39

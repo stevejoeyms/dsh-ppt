@@ -1,61 +1,47 @@
 {
   "schema": "ppt-master.svg-quality-report.v1",
   "stage": "final",
-  "canonical_authoring": true,
-  "target": "/Users/joey/Documents/MyFile/project/company/dsh-ppt-expert/templates/corp-default/anchors/anchor_a.svg",
+  "canonical_authoring": false,
+  "target": "/Users/joey/Documents/MyFile/project/company/dsh-ppt-expert/templates/.staging/corp-default.15422/anchors",
   "source_fingerprint": {
     "algorithm": "sha256",
-    "digest": "31490a7a54e4c483f56b5b9e1fad3579d5833bd1e30974b7accf464e5a375a72",
-    "file_count": 1,
+    "digest": "078e1be16fa7d77c595eaae396051d388da0cda5fc4a27027afafa7ac385412c",
+    "file_count": 2,
     "files": [
       {
         "file": "anchor_a.svg",
-        "sha256": "5ced3c3d63e0328e6b20b232771e9ea3acb4b514e82de9883e90e6b503032ca7"
+        "sha256": "a09db3c189f228ee8f01d68ef79a7c32e42c4dc9248ff82ce5b412b893eae20d"
+      },
+      {
+        "file": "anchor_b.svg",
+        "sha256": "e5b0c635e86ab069c75ff35a0978910152890bb1a2756260b635747014c28d39"
       }
     ]
   },
   "summary": {
-    "total": 1,
-    "passed": 0,
+    "total": 2,
+    "passed": 2,
     "warnings": 1,
-    "errors": 2,
+    "errors": 0,
     "file_errors": 0,
-    "file_warnings": 1,
-    "project_errors": 2,
-    "project_warnings": 0
+    "file_warnings": 0,
+    "project_errors": 0,
+    "project_warnings": 1
   },
   "issue_types": {
-    "communication_trace_error": 1,
-    "pptx_structure_error": 1
+    "pptx_structure_warning": 1
   },
   "categories": {
     "blocking": {
-      "count": 2,
-      "issues": [
-        {
-          "scope": "communication_trace",
-          "message": "Communication trace: missing spec_lock.md with a ## communication section."
-        },
-        {
-          "scope": "pptx_structure",
-          "message": "spec_lock.md must contain one complete pptx_structure.mode: structured contract."
-        }
-      ]
+      "count": 0,
+      "issues": []
     },
     "introduced": {
-      "count": 3,
+      "count": 1,
       "issues": [
         {
-          "file": "anchor_a.svg",
-          "message": "Noncanonical compact authoring: Visible text requires one direct root font-family default; semantic groups and text elements keep only real overrides (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
-        },
-        {
-          "file": "anchor_a.svg",
-          "message": "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (12 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): svg[1]:font-family None -> 'Arial, Microsoft YaHei, sans-serif'; text[4]:font-family 'Arial, Microsoft YaHei, sans-serif' -> None; text[7]:font-family 'Arial, Microsoft YaHei, sans-serif' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
-        },
-        {
-          "file": "anchor_a.svg",
-          "message": "Noncanonical compact authoring: Authoring SVG contains safely compactable page-space metadata (6 attribute(s)); examples: zone_nav_bar:data-pptx-bounds '80,28,1200,28' -> '80 28 1200 28'; zone_status_badge:data-pptx-bounds '1620,28,220,30' -> '1620 28 220 30'; zone_title_band:data-pptx-bounds '80,64,1520,76' -> '80 64 1520 76' (advisory; normalize with `python3 scripts/compact_svg_coordinates.py <svg_output> --inplace --keep-native-frames`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+          "scope": "pptx_structure",
+          "message": "layout keys layout_body_cards, layout_data_insight declare identical static Layout framing and placeholder contracts; they compile to duplicate Layouts. Either merge them into one reusable key (spec_lock.md pptx_layouts + each SVG root), or — when their reusable contracts genuinely differ — assign distinct explicit default placeholder bounds and/or mark only truly stable framing as data-pptx-layer=\"layout\". Slide-local content geometry does not define a Layout. This recommendation is advisory; no change or disposition is required."
         }
       ]
     },
@@ -78,12 +64,12 @@
   },
   "carrier_receipt": {
     "scope": "informational-not-a-quota",
-    "pages": 1,
+    "pages": 2,
     "totals": {
-      "text_elements": 11,
+      "text_elements": 22,
       "image_placements": 0,
       "icons": 0,
-      "svg_geometry_elements": 5,
+      "svg_geometry_elements": 14,
       "preset_shapes": 0,
       "page_frame_elements": 0,
       "marker_uses": 0,
@@ -108,11 +94,11 @@
     "geometry_elements": {
       "circle": 0,
       "ellipse": 0,
-      "line": 0,
+      "line": 1,
       "path": 0,
       "polygon": 0,
       "polyline": 0,
-      "rect": 5
+      "rect": 13
     },
     "preset_names": {},
     "native_objects": {
@@ -128,30 +114,21 @@
     "template": [],
     "animation": [],
     "illustration": [],
-    "communication_trace": [
-      {
-        "severity": "error",
-        "message": "Communication trace: missing spec_lock.md with a ## communication section."
-      }
-    ],
+    "communication_trace": [],
     "pptx_structure": [
       {
-        "severity": "error",
-        "message": "spec_lock.md must contain one complete pptx_structure.mode: structured contract."
+        "severity": "warning",
+        "message": "layout keys layout_body_cards, layout_data_insight declare identical static Layout framing and placeholder contracts; they compile to duplicate Layouts. Either merge them into one reusable key (spec_lock.md pptx_layouts + each SVG root), or — when their reusable contracts genuinely differ — assign distinct explicit default placeholder bounds and/or mark only truly stable framing as data-pptx-layer=\"layout\". Slide-local content geometry does not define a Layout. This recommendation is advisory; no change or disposition is required."
       }
     ]
   },
   "files": [
     {
       "file": "anchor_a.svg",
-      "path": "/Users/joey/Documents/MyFile/project/company/dsh-ppt-expert/templates/corp-default/anchors/anchor_a.svg",
+      "path": "/Users/joey/Documents/MyFile/project/company/dsh-ppt-expert/templates/.staging/corp-default.15422/anchors/anchor_a.svg",
       "exists": true,
       "errors": [],
-      "warnings": [
-        "Noncanonical compact authoring: Visible text requires one direct root font-family default; semantic groups and text elements keep only real overrides (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)",
-        "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (12 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): svg[1]:font-family None -> 'Arial, Microsoft YaHei, sans-serif'; text[4]:font-family 'Arial, Microsoft YaHei, sans-serif' -> None; text[7]:font-family 'Arial, Microsoft YaHei, sans-serif' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)",
-        "Noncanonical compact authoring: Authoring SVG contains safely compactable page-space metadata (6 attribute(s)); examples: zone_nav_bar:data-pptx-bounds '80,28,1200,28' -> '80 28 1200 28'; zone_status_badge:data-pptx-bounds '1620,28,220,30' -> '1620 28 220 30'; zone_title_band:data-pptx-bounds '80,64,1520,76' -> '80 64 1520 76' (advisory; normalize with `python3 scripts/compact_svg_coordinates.py <svg_output> --inplace --keep-native-frames`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
-      ],
+      "warnings": [],
       "info": {
         "viewbox": "0 0 1920 1080",
         "carrier_receipt": {
@@ -202,7 +179,65 @@
         "tspan_elements": 0
       },
       "passed": true,
-      "source_sha256": "5ced3c3d63e0328e6b20b232771e9ea3acb4b514e82de9883e90e6b503032ca7"
+      "source_sha256": "a09db3c189f228ee8f01d68ef79a7c32e42c4dc9248ff82ce5b412b893eae20d"
+    },
+    {
+      "file": "anchor_b.svg",
+      "path": "/Users/joey/Documents/MyFile/project/company/dsh-ppt-expert/templates/.staging/corp-default.15422/anchors/anchor_b.svg",
+      "exists": true,
+      "errors": [],
+      "warnings": [],
+      "info": {
+        "viewbox": "0 0 1920 1080",
+        "carrier_receipt": {
+          "text_elements": 11,
+          "images": {
+            "placements": 0,
+            "files": [],
+            "max_frame_share": 0.0
+          },
+          "icons": 0,
+          "effects": {
+            "inline_emphasis_runs": 0,
+            "gradient_uses": 0,
+            "filter_uses": 0,
+            "text_effects": 0
+          },
+          "geometry": {
+            "svg_elements": {
+              "rect": 8,
+              "circle": 0,
+              "ellipse": 0,
+              "line": 1,
+              "polyline": 0,
+              "polygon": 0,
+              "path": 0
+            },
+            "preset_shapes": 0,
+            "preset_names": {},
+            "page_frame_elements": 0,
+            "marker_uses": {
+              "start": 0,
+              "mid": 0,
+              "end": 0
+            }
+          },
+          "native_objects": {
+            "chart": 0,
+            "table": 0,
+            "formula_block": 0,
+            "formula_inline": 0,
+            "other": 0
+          }
+        },
+        "fonts": [
+          "Arial, Microsoft YaHei, sans-serif"
+        ],
+        "text_elements": 11,
+        "tspan_elements": 0
+      },
+      "passed": true,
+      "source_sha256": "e5b0c635e86ab069c75ff35a0978910152890bb1a2756260b635747014c28d39"
     }
   ]
 }

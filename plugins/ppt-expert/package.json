@@ -5,7 +5,7 @@
   "type": "module",
   "main": "./index.js",
   "engines": {
-    "dsh": ">=0.2.2-rc.5"
+    "dsh": ">=0.2.2-rc.5 || >=0.3.0-rc.1"
   },
   "exports": {
     ".": "./index.js",

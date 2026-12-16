@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import re
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -11,13 +13,17 @@ from typing import Any
 from pptx import Presentation
 
 from .errors import EngineError
-from .security import atomic_write_json, parse_xml_safe
+from .security import atomic_write_json, canonical_sha256, parse_xml_safe, validate_pptx_archive
 from .theme_validator import _parse_hex, bt709_luma_255, contrast_ratio
-from .vendor import run_ppt_master_script
+from .vendor import run_ppt_master_script, verify_vendor_integrity
 from .workflow import (
+    canonical_plan_sha256,
+    file_sha256,
     load_run_state,
     require_confirmed_plan,
+    resolve_active_slides,
     run_dir_for,
+    run_lock,
     save_run_state,
     verify_contract_integrity,
 )
@@ -31,6 +37,23 @@ _NS = {
     "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
     "a14": "http://schemas.microsoft.com/office/drawing/2010/main",
 }
+
+
+def _parse_px(raw: str | None, default: float | None = None) -> float | None:
+    if raw is None:
+        return default
+    cleaned = str(raw).strip().lower()
+    for unit in ("px", "pt"):
+        if cleaned.endswith(unit):
+            cleaned = cleaned[: -len(unit)].strip()
+            break
+    if not cleaned:
+        return default
+    try:
+        val = float(cleaned)
+    except ValueError:
+        return default
+    return val if math.isfinite(val) else default
 
 
 def _estimate_text_width_px(text: str, font_size: float) -> float:
@@ -74,6 +97,11 @@ def lint_pre_svgs(
         "zone_footer_source": "footer_source",
     }
     margin_ratio = float(contract.get("typography", {}).get("text_margin_buffer_ratio", 0.12))
+    banned_charts = {str(c).lower() for c in contract.get("l1_locks", {}).get("banned_charts", [])}
+
+    if not svg_paths:
+        findings.append({"page_id": "deck", "rule_id": "EMPTY_SVG_COLLECTION", "message": "No SVG slides provided."})
+        return {"ok": False, "stage": "pre", "findings": findings}
 
     for svg_path in svg_paths:
         page_id = svg_path.parent.name if svg_path.name == "slide.svg" else svg_path.stem
@@ -126,6 +154,14 @@ def lint_pre_svgs(
                 try:
                     meta = json.loads((elem.text or "").strip())
                     ctype = str(meta.get("chart_type") or meta.get("type") or "").lower()
+                    if ctype and ctype in banned_charts:
+                        findings.append(
+                            {
+                                "page_id": page_id,
+                                "rule_id": "L1_BANNED_CHART",
+                                "message": f"Banned chart type '{ctype}' in metadata.",
+                            }
+                        )
                     if any(k in ctype for k in ("bar", "column", "area")):
                         axes_val_min = ((meta.get("axes") or {}).get("value") or {}).get("minimum")
                         y_axis_min = (meta.get("y_axis") or {}).get("min")
@@ -170,91 +206,165 @@ def lint_pre_svgs(
                             }
                         )
 
-        # 6. WCAG contrast & 12% text width headroom inside <g data-pptx-bounds>
-        for g in root.iter():
-            if g.tag.split("}")[-1].lower() != "g":
-                continue
-            bounds = _parse_bounds(g.attrib.get("data-pptx-bounds"))
-            # Determine background fill for contrast checks (first rect in group or #FFFFFF)
-            bg_hex = "#FFFFFF"
-            for child in g:
-                if child.tag.split("}")[-1].lower() == "rect":
-                    f = child.attrib.get("fill", "").strip()
-                    if _HEX_RE.match(f):
-                        bg_hex = f
-                        break
-            bg_rgb = _parse_hex(bg_hex, "bg")
+        # 6. WCAG contrast (innermost enclosing background rect) & 12% text width headroom
+        rects: list[tuple[float, float, float, float, str]] = []
+        for elem in root.iter():
+            if elem.tag.split("}")[-1].lower() == "rect":
+                f = elem.attrib.get("fill", "").strip()
+                if _HEX_RE.match(f):
+                    rx = _parse_px(elem.attrib.get("x"), 0.0) or 0.0
+                    ry = _parse_px(elem.attrib.get("y"), 0.0) or 0.0
+                    rw = _parse_px(elem.attrib.get("width"), 0.0) or 0.0
+                    rh = _parse_px(elem.attrib.get("height"), 0.0) or 0.0
+                    if rw > 0 and rh > 0:
+                        rects.append((rx, ry, rw, rh, f))
 
-            for t in g.iter():
-                if t.tag.split("}")[-1].lower() != "text":
-                    continue
+        def _enclosing_bg(px: float | None, py: float | None, fallback: str = "#FFFFFF") -> str:
+            if px is None or py is None:
+                return fallback
+            chosen = fallback
+            for rx, ry, rw, rh, fill_hex in rects:
+                if rx <= px <= (rx + rw) and ry <= py <= (ry + rh):
+                    chosen = fill_hex
+            return chosen
+
+        def _check_text_node(t: Any, bounds: tuple[float, float, float, float] | None, group_bg: str) -> None:
+            fsize = _parse_px(t.attrib.get("font-size"), 16.0) or 16.0
+            is_bold = str(t.attrib.get("font-weight", "")).lower() in {"bold", "700", "800", "900"}
+            anchor = str(t.attrib.get("text-anchor", "start")).strip().lower()
+            parent_x = _parse_px(t.attrib.get("x"))
+            parent_y = _parse_px(t.attrib.get("y"))
+
+            tspans = [c for c in t if c.tag.split("}")[-1].lower() == "tspan"]
+            lines: list[tuple[str, float | None, float | None, str, float, bool, str]] = []
+            if tspans:
+                cur_y = parent_y
+                for sp in tspans:
+                    ltxt = "".join(sp.itertext()).strip()
+                    lx = _parse_px(sp.attrib.get("x"), parent_x)
+                    if "y" in sp.attrib:
+                        cur_y = _parse_px(sp.attrib.get("y"), cur_y)
+                    elif "dy" in sp.attrib:
+                        dy = _parse_px(sp.attrib.get("dy"), 0.0) or 0.0
+                        cur_y = (cur_y if cur_y is not None else 0.0) + dy
+                    if ltxt:
+                        lfill = (sp.attrib.get("fill") or t.attrib.get("fill") or "").strip()
+                        lfsize = _parse_px(sp.attrib.get("font-size"), fsize) or fsize
+                        lbold = (
+                            str(sp.attrib.get("font-weight", "")).lower() in {"bold", "700", "800", "900"}
+                            if "font-weight" in sp.attrib
+                            else is_bold
+                        )
+                        lanchor = str(sp.attrib.get("text-anchor", anchor)).strip().lower()
+                        lines.append((ltxt, lx, cur_y, lfill, lfsize, lbold, lanchor))
+            else:
                 txt = "".join(t.itertext()).strip()
-                if not txt:
-                    continue
-                fsize = float(t.attrib.get("font-size", "16") or 16)
-                is_bold = str(t.attrib.get("font-weight", "")).lower() in {"bold", "700", "800", "900"}
-                fill = t.attrib.get("fill", "").strip()
-                if _HEX_RE.match(fill):
-                    cr = contrast_ratio(_parse_hex(fill, "text"), bg_rgb)
-                    is_large = fsize >= 24.0 or (is_bold and fsize >= 18.66)
+                if txt:
+                    lines.append((txt, parent_x, parent_y, (t.attrib.get("fill") or "").strip(), fsize, is_bold, anchor))
+
+            for ltxt, lx, ly, lfill, lfsize, lbold, lanchor in lines:
+                bg_hex = _enclosing_bg(lx, ly, group_bg)
+                bg_rgb = _parse_hex(bg_hex, "bg")
+                if _HEX_RE.match(lfill):
+                    cr = contrast_ratio(_parse_hex(lfill, "text"), bg_rgb)
+                    is_large = lfsize >= 24.0 or (lbold and lfsize >= 18.66)
                     req = 3.0 if is_large else 4.5
                     if cr < req:
                         findings.append(
                             {
                                 "page_id": page_id,
                                 "rule_id": "WCAG_CONTRAST_FAIL",
-                                "message": f"Text {txt[:25]!r} contrast {cr:.2f}:1 < {req}:1 against {bg_hex}.",
+                                "message": f"Text {ltxt[:25]!r} contrast {cr:.2f}:1 < {req}:1 against {bg_hex}.",
                             }
                         )
-                if bounds is not None and "x" in t.attrib:
-                    try:
-                        tx = float(t.attrib["x"])
-                        est_w = _estimate_text_width_px(txt, fsize) * (1.0 + margin_ratio)
-                        bound_right = bounds[0] + bounds[2]
-                        if tx + est_w > bound_right:
-                            findings.append(
-                                {
-                                    "page_id": page_id,
-                                    "rule_id": "TEXT_HEADROOM_OVERFLOW",
-                                    "message": f"Text {txt[:25]!r} with {int(margin_ratio*100)}% buffer ({tx+est_w:.1f}px) exceeds bound {bound_right:.1f}px.",
-                                }
-                            )
-                    except ValueError:
-                        pass
+                if bounds is not None and lx is not None:
+                    est_w = _estimate_text_width_px(ltxt, lfsize) * (1.0 + margin_ratio)
+                    if lanchor == "middle":
+                        left_edge, right_edge = lx - est_w / 2.0, lx + est_w / 2.0
+                    elif lanchor == "end":
+                        left_edge, right_edge = lx - est_w, lx
+                    else:
+                        left_edge, right_edge = lx, lx + est_w
+                    bound_left, bound_right = bounds[0], bounds[0] + bounds[2]
+                    if right_edge > bound_right or left_edge < (bound_left - 1.0):
+                        findings.append(
+                            {
+                                "page_id": page_id,
+                                "rule_id": "TEXT_HEADROOM_OVERFLOW",
+                                "message": (
+                                    f"Text {ltxt[:25]!r} with {int(margin_ratio*100)}% buffer "
+                                    f"[{left_edge:.1f}..{right_edge:.1f}] exceeds bound [{bound_left:.1f}..{bound_right:.1f}]."
+                                ),
+                            }
+                        )
+
+        checked_text_ids: set[int] = set()
+        for g in root.iter():
+            if g.tag.split("}")[-1].lower() != "g":
+                continue
+            bounds = _parse_bounds(g.attrib.get("data-pptx-bounds"))
+            group_bg = "#FFFFFF"
+            for child in g:
+                if child.tag.split("}")[-1].lower() == "rect":
+                    f = child.attrib.get("fill", "").strip()
+                    if _HEX_RE.match(f):
+                        group_bg = f
+                        break
+            for t in g:
+                if t.tag.split("}")[-1].lower() == "text" and id(t) not in checked_text_ids:
+                    checked_text_ids.add(id(t))
+                    _check_text_node(t, bounds, group_bg)
+        for t in root.iter():
+            if t.tag.split("}")[-1].lower() == "text" and id(t) not in checked_text_ids:
+                checked_text_ids.add(id(t))
+                _check_text_node(t, None, "#FFFFFF")
 
     if run_vendor_checker and svg_paths:
-        for sp in svg_paths:
-            proc = run_ppt_master_script(
-                "svg_quality_checker.py",
-                [str(sp), "--canonical-authoring", "--stage", "final", "--json"],
-                cwd=sp.parent,
-                check_attribution=False,
-            )
-            if proc.returncode != 0:
-                findings.append(
-                    {
-                        "page_id": sp.parent.name if sp.name == "slide.svg" else sp.stem,
-                        "rule_id": "PPT_MASTER_SVG_CHECK",
-                        "message": proc.stdout.strip()[-300:] or proc.stderr.strip()[-300:],
-                    }
+        with tempfile.TemporaryDirectory() as vtmp:
+            vtmp_path = Path(vtmp)
+            for sp in svg_paths:
+                proc = run_ppt_master_script(
+                    "svg_quality_checker.py",
+                    [str(sp), "--canonical-authoring", "--stage", "final", "--json"],
+                    cwd=vtmp_path,
+                    check_attribution=False,
                 )
+                if proc.returncode != 0:
+                    findings.append(
+                        {
+                            "page_id": sp.parent.name if sp.name == "slide.svg" else sp.stem,
+                            "rule_id": "PPT_MASTER_SVG_CHECK",
+                            "message": proc.stdout.strip()[-300:] or proc.stderr.strip()[-300:],
+                        }
+                    )
 
     return {"ok": len(findings) == 0, "stage": "pre", "findings": findings}
 
 
 def lint_post_pptx(pptx_path: Path, expected_slide_count: int | None = None) -> dict[str, Any]:
     """Run deterministic post-compile OOXML + pptx_delivery_check.py checks."""
-    if not pptx_path.exists():
-        raise EngineError("POST_GATE_FAILED", f"PPTX not found: {pptx_path}")
-    findings: list[dict[str, Any]] = []
+    ext_media = validate_pptx_archive(pptx_path, error_code="POST_GATE_FAILED", collect_external_media=True)
+    if ext_media:
+        findings = [
+            {
+                "page_id": Path(item["member"]).stem.split(".")[0],
+                "rule_id": "POST_EXTERNAL_MEDIA_FORBIDDEN",
+                "message": f"External media reference in {item['member']}: {item['target']}",
+            }
+            for item in ext_media
+        ]
+        return {"ok": False, "stage": "post", "findings": findings}
+    verify_vendor_integrity()
+    findings = []
 
-    # 1. Wrap ppt-master pptx_delivery_check.py
-    dc_proc = run_ppt_master_script(
-        "pptx_delivery_check.py",
-        [str(pptx_path)],
-        cwd=pptx_path.parent,
-        check_attribution=False,
-    )
+    # 1. Wrap ppt-master pptx_delivery_check.py (inside temp cwd so no side-effect artifacts)
+    with tempfile.TemporaryDirectory() as dtmp:
+        dc_proc = run_ppt_master_script(
+            "pptx_delivery_check.py",
+            [str(pptx_path)],
+            cwd=Path(dtmp),
+            check_attribution=False,
+        )
     if dc_proc.returncode != 0:
         findings.append(
             {
@@ -340,7 +450,7 @@ def lint_post_pptx(pptx_path: Path, expected_slide_count: int | None = None) -> 
                 in_formula = False
                 while cur in parent_map:
                     cur = parent_map[cur]
-                    if cur.tag.endswith("}m") or "drawing/2010/main" in cur.tag:
+                    if cur.tag == f"{{{_NS['a14']}}}m":
                         in_formula = True
                         break
                 if not in_formula:
@@ -364,28 +474,41 @@ def lint_post_pptx(pptx_path: Path, expected_slide_count: int | None = None) -> 
                         }
                     )
 
-            # Check top-level <p:spTree>/<p:sp> bounds (exclude <p:grpSp> child coordinates)
+            # Check top-level <p:spTree> shape bounds (p:sp, p:pic, p:graphicFrame)
             sp_tree = root.find("./p:cSld/p:spTree", _NS)
             if sp_tree is not None:
-                for sp in sp_tree.findall("./p:sp", _NS):
-                    xfrm = sp.find("./p:spPr/a:xfrm", _NS)
-                    if xfrm is None:
-                        continue
-                    off = xfrm.find("a:off", _NS)
-                    ext = xfrm.find("a:ext", _NS)
-                    if off is None or ext is None:
-                        continue
-                    x, y = int(off.attrib.get("x", "0")), int(off.attrib.get("y", "0"))
-                    cx, cy = int(ext.attrib.get("cx", "0")), int(ext.attrib.get("cy", "0"))
-                    tol = 12700  # 1pt tolerance
-                    if x < -tol or y < -tol or (x + cx) > (slide_w + tol) or (y + cy) > (slide_h + tol):
-                        findings.append(
-                            {
-                                "page_id": page_id,
-                                "rule_id": "OOXML_SHAPE_OUT_OF_BOUNDS",
-                                "message": f"Shape out of slide bounds in {sname}: ({x},{y},{cx},{cy}).",
-                            }
-                        )
+                for tag_name in ("p:sp", "p:pic", "p:graphicFrame"):
+                    for sp in sp_tree.findall(f"./{tag_name}", _NS):
+                        xfrm = sp.find("./p:spPr/a:xfrm", _NS)
+                        if xfrm is None:
+                            xfrm = sp.find("./p:xfrm", _NS)
+                        if xfrm is None:
+                            continue
+                        off = xfrm.find("a:off", _NS)
+                        ext = xfrm.find("a:ext", _NS)
+                        if off is None or ext is None:
+                            continue
+                        try:
+                            x, y = int(off.attrib.get("x", "0")), int(off.attrib.get("y", "0"))
+                            cx, cy = int(ext.attrib.get("cx", "0")), int(ext.attrib.get("cy", "0"))
+                        except ValueError:
+                            findings.append(
+                                {
+                                    "page_id": page_id,
+                                    "rule_id": "OOXML_INVALID_GEOMETRY",
+                                    "message": f"Non-integer shape geometry in {sname}.",
+                                }
+                            )
+                            continue
+                        tol = 12700  # 1pt tolerance
+                        if x < -tol or y < -tol or (x + cx) > (slide_w + tol) or (y + cy) > (slide_h + tol):
+                            findings.append(
+                                {
+                                    "page_id": page_id,
+                                    "rule_id": "OOXML_SHAPE_OUT_OF_BOUNDS",
+                                    "message": f"Shape out of slide bounds in {sname}: ({x},{y},{cx},{cy}).",
+                                }
+                            )
 
         for cname in chart_names:
             croot = parse_xml_safe(zf.read(cname))
@@ -405,32 +528,108 @@ def lint_post_pptx(pptx_path: Path, expected_slide_count: int | None = None) -> 
 def run_qa_gate(workspace_root: str | Path, run_id: str) -> dict[str, Any]:
     """Run full deterministic pre + post QA gate on a run and persist qa_report.json."""
     rdir = run_dir_for(workspace_root, run_id)
-    state = load_run_state(rdir)
-    contract = verify_contract_integrity(rdir)
-    plan_doc = require_confirmed_plan(rdir)
+    with run_lock(rdir):
+        state = load_run_state(rdir)
+        contract = verify_contract_integrity(rdir)
+        plan_doc = require_confirmed_plan(rdir, state, check_circuit_breaker=True)
 
-    slides = sorted(plan_doc.get("slides", []), key=lambda s: int(s.get("seq", 0)))
-    svg_paths = [rdir / "pages" / s["slide_id"] / "slide.svg" for s in slides]
-    pre_res = lint_pre_svgs(svg_paths, contract, run_vendor_checker=True)
+        bm_path = rdir / "build_manifest.json"
+        if not bm_path.is_file():
+            raise EngineError(
+                "STALE_BUILD_ARTIFACT",
+                "Missing build_manifest.json; run build-pptx before qa-gate.",
+            )
+        manifest = json.loads(bm_path.read_text(encoding="utf-8"))
+        if manifest.get("stale") is True:
+            raise EngineError(
+                "STALE_BUILD_ARTIFACT",
+                "Build manifest is stale after slide/plan changes; rebuild via build-pptx before qa-gate.",
+            )
+        if manifest.get("revision") != state.get("revision") or state.get(
+            "last_build_manifest_sha256"
+        ) != canonical_sha256(manifest):
+            raise EngineError(
+                "STALE_BUILD_ARTIFACT",
+                "Build manifest revision/digest mismatch against run_state.json; rebuild via build-pptx.",
+            )
+        if manifest.get("contract_sha256") != state.get("contract_sha256") or manifest.get(
+            "confirmed_plan_sha256"
+        ) != canonical_plan_sha256(plan_doc):
+            raise EngineError(
+                "STALE_BUILD_ARTIFACT",
+                "Build manifest contract/plan digest mismatch; rebuild via build-pptx.",
+            )
 
-    pptx_path = Path(state.get("export_pptx", rdir / "exports" / f"{run_id}.pptx"))
-    post_res = lint_post_pptx(pptx_path, expected_slide_count=len(slides))
+        active_slides = resolve_active_slides(rdir, state, plan_doc)
+        expected_slides = [{"slide_id": sid, "svg_sha256": file_sha256(sp)} for sid, sp in active_slides]
+        if manifest.get("ordered_slides") != expected_slides:
+            raise EngineError(
+                "STALE_BUILD_ARTIFACT",
+                "Active slide SVG hashes do not match build_manifest.json; rebuild via build-pptx.",
+            )
 
-    all_findings = pre_res["findings"] + post_res["findings"]
-    status = "PASS" if len(all_findings) == 0 else "BLOCK"
-    report = {
-        "schema_version": "1.0",
-        "run_id": run_id,
-        "contract_sha256": contract["contract_sha256"],
-        "round": state.get("rework_round", 0),
-        "status": status,
-        "pre_gate": pre_res,
-        "post_gate": post_res,
-        "findings": all_findings,
-    }
-    atomic_write_json(rdir / "qa_report.json", report)
-    state["stage"] = "ready" if status == "PASS" else "qa_blocked"
-    save_run_state(rdir, state)
-    if status != "PASS":
-        raise EngineError("QA_GATE_BLOCKED", f"QA gate blocked with {len(all_findings)} finding(s).", report)
-    return {"ok": True, **report}
+        pptx_path = Path(manifest.get("export_path") or state.get("export_pptx", rdir / "exports" / f"{run_id}.pptx"))
+        if not pptx_path.is_file() or file_sha256(pptx_path) != manifest.get("export_sha256"):
+            raise EngineError(
+                "STALE_BUILD_ARTIFACT",
+                "Exported PPTX is missing or modified since build_manifest.json was recorded.",
+            )
+
+        svg_paths = [sp for _, sp in active_slides]
+        is_rt = manifest.get("authoritative_mode") == "pptx_roundtrip"
+        pre_res = lint_pre_svgs(svg_paths, contract, run_vendor_checker=not is_rt)
+        if is_rt and state.get("active_roundtrip_dir"):
+            qc_rt = run_ppt_master_script(
+                "svg_quality_checker.py",
+                [str(state["active_roundtrip_dir"]), "--roundtrip", "--json"],
+                cwd=rdir,
+                check_attribution=False,
+            )
+            if qc_rt.returncode != 0:
+                pre_res["findings"].append(
+                    {
+                        "page_id": "roundtrip",
+                        "rule_id": "PPT_MASTER_SVG_CHECK",
+                        "message": qc_rt.stdout.strip()[-300:] or qc_rt.stderr.strip()[-300:],
+                    }
+                )
+                pre_res["ok"] = False
+        post_res = lint_post_pptx(pptx_path, expected_slide_count=len(active_slides))
+        expected_native = manifest.get("expected_native_objects") or {}
+        if expected_native:
+            from .compiler import verify_compiled_native_objects
+
+            try:
+                verify_compiled_native_objects(
+                    pptx_path,
+                    expected_native,
+                    ordered_slide_ids=[sid for sid, _ in active_slides],
+                )
+            except EngineError as exc:
+                post_res["findings"].append(
+                    {"page_id": "deck", "rule_id": exc.code, "message": exc.message}
+                )
+                post_res["ok"] = False
+
+        all_findings = pre_res["findings"] + post_res["findings"]
+        status = "PASS" if len(all_findings) == 0 else "BLOCK"
+        report = {
+            "schema_version": "1.0",
+            "run_id": run_id,
+            "revision": manifest.get("revision"),
+            "authoritative_mode": manifest.get("authoritative_mode"),
+            "export_sha256": manifest.get("export_sha256"),
+            "contract_sha256": contract["contract_sha256"],
+            "round": state.get("rework_round", 0),
+            "status": status,
+            "pre_gate": pre_res,
+            "post_gate": post_res,
+            "findings": all_findings,
+        }
+        atomic_write_json(rdir / "qa_report.json", report)
+        state["stage"] = "ready" if status == "PASS" else "qa_blocked"
+        state["qa_passed"] = status == "PASS"
+        save_run_state(rdir, state)
+        if status != "PASS":
+            raise EngineError("QA_GATE_BLOCKED", f"QA gate blocked with {len(all_findings)} finding(s).", report)
+        return {"ok": True, **report}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -110,8 +111,10 @@ def load_preset(
                 )
             spec = bounds[key]
             if isinstance(spec, list) and len(spec) == 2 and all(isinstance(x, (int, float)) for x in spec):
-                if not isinstance(val, (int, float)) or isinstance(val, bool):
-                    raise EngineError("INVALID_PRESET_OVERRIDE", f"'{key}' must be numeric.")
+                if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(float(val)):
+                    raise EngineError("INVALID_PRESET_OVERRIDE", f"'{key}' must be a finite number.")
+                if key == "max_rework_rounds" and not isinstance(val, int):
+                    raise EngineError("INVALID_PRESET_OVERRIDE", "'max_rework_rounds' must be an integer.")
                 lo, hi = spec[0], spec[1]
                 if val < lo or val > hi:
                     raise EngineError(

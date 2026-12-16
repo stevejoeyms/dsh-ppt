@@ -26,6 +26,7 @@ from unittest import mock
 
 import yaml
 from pptx import Presentation
+from pptx.util import Inches
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -85,8 +86,18 @@ def _valid_theme_dict(theme_id: str = "test-theme") -> dict:
     }
 
 
-def _build_fixture_pptx(dest: Path, *, duplicate_layouts: bool = False, font_name: str = "PingFang SC") -> Path:
+def _build_fixture_pptx(
+    dest: Path,
+    *,
+    duplicate_layouts: bool = False,
+    swapped_title_body: bool = False,
+    font_name: str = "PingFang SC",
+    width_inches: float = 13.333,
+    height_inches: float = 7.5,
+) -> Path:
     prs = Presentation()
+    prs.slide_width = Inches(width_inches)
+    prs.slide_height = Inches(height_inches)
     if duplicate_layouts and len(prs.slide_layouts) >= 3:
         # Clear all placeholders on two different layouts so their quantized signatures collide.
         for layout_idx in (1, 2):
@@ -94,6 +105,20 @@ def _build_fixture_pptx(dest: Path, *, duplicate_layouts: bool = False, font_nam
             for ph in list(layout.placeholders):
                 sp = ph._element
                 sp.getparent().remove(sp)
+    if swapped_title_body and len(prs.slide_layouts) >= 10:
+        box_a = (Inches(0.5), Inches(0.5), Inches(12.0), Inches(1.2))
+        box_b = (Inches(0.5), Inches(2.0), Inches(12.0), Inches(4.5))
+        for layout_idx, (t_box, b_box) in ((2, (box_a, box_b)), (9, (box_b, box_a))):
+            layout = prs.slide_layouts[layout_idx]
+            for ph in list(layout.placeholders):
+                ph_type = str(ph.placeholder_format.type).split(".")[-1].lower()
+                if "title" in ph_type:
+                    ph.left, ph.top, ph.width, ph.height = t_box
+                elif "body" in ph_type:
+                    ph.left, ph.top, ph.width, ph.height = b_box
+                else:
+                    sp = ph._element
+                    sp.getparent().remove(sp)
 
     slide = prs.slides.add_slide(prs.slide_layouts[0])
     if slide.shapes.title is not None:
@@ -108,25 +133,26 @@ class TestPresetsThemesDistill(unittest.TestCase):
     """Comprehensive adversarial & boundary suite for presets, themes, security, and distillation."""
 
     def setUp(self) -> None:
-        # Keep workspace inside PROJECT_ROOT so default containment roots accept it cleanly.
-        self._tmp_root_obj = tempfile.TemporaryDirectory(dir=PROJECT_ROOT / "templates" / ".staging")
+        self._tmp_root_obj = tempfile.TemporaryDirectory()
         self.ws = Path(self._tmp_root_obj.name)
         self.addCleanup(self._tmp_root_obj.cleanup)
+        self._isolated_counter = 0
 
-    def _backup_registry_and_alias(self, alias: str) -> None:
-        reg_file = registry_path()
-        orig_reg = reg_file.read_bytes() if reg_file.exists() else None
-        alias_dir = PROJECT_ROOT / "templates" / alias
-
-        def _restore() -> None:
-            if alias_dir.exists():
-                shutil.rmtree(alias_dir, ignore_errors=True)
-            if orig_reg is None:
-                reg_file.unlink(missing_ok=True)
-            else:
-                reg_file.write_bytes(orig_reg)
-
-        self.addCleanup(_restore)
+    def _isolated_templates_dir(self, *, seed_corp_default: bool = True) -> Path:
+        self._isolated_counter += 1
+        tdir = self.ws / f"isolated_templates_{self._isolated_counter}"
+        tdir.mkdir(parents=True, exist_ok=True)
+        if seed_corp_default:
+            src_corp = PROJECT_ROOT / "templates" / "corp-default"
+            if src_corp.is_dir():
+                shutil.copytree(src_corp, tdir / "corp-default")
+            src_reg = PROJECT_ROOT / "templates" / "template_registry.yaml"
+            if src_reg.is_file():
+                shutil.copy2(src_reg, tdir / "template_registry.yaml")
+        patcher = mock.patch("ppt_expert_engine.distill._templates_dir", return_value=tdir)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return tdir
 
     # ------------------------------------------------------------------
     # 1. L1 override & unknown/out-of-bounds override rejection + partial L2 hash split
@@ -136,17 +162,20 @@ class TestPresetsThemesDistill(unittest.TestCase):
         before_presets = _snapshot_dir_hashes(presets_dir)
         contract_out = self.ws / "design_contract.json"
 
-        invalid_cases = [
+        invalid_cases: list[tuple[str, object, str]] = [
             ("nested_l1", {"l1": {"allow_3d_charts": True}}, "L1_OVERRIDE_FORBIDDEN"),
             ("top_level_l1", {"allow_3d_charts": True}, "L1_OVERRIDE_FORBIDDEN"),
             ("unknown_key", {"nonexistent_param": 123}, "INVALID_PRESET_OVERRIDE"),
             ("oob_whitespace", {"whitespace_min": 0.02}, "INVALID_PRESET_OVERRIDE"),
+            ("nan_whitespace", "whitespace_min: .nan\n", "INVALID_PRESET_OVERRIDE"),
+            ("float_rework_rounds", {"max_rework_rounds": 1.5}, "INVALID_PRESET_OVERRIDE"),
         ]
 
         for label, payload, expected_code in invalid_cases:
             with self.subTest(case=label):
                 override_file = self.ws / f"override_{label}.yaml"
-                override_file.write_text(yaml.safe_dump(payload), encoding="utf-8")
+                override_text = payload if isinstance(payload, str) else yaml.safe_dump(payload)
+                override_file.write_text(override_text, encoding="utf-8")
                 with self.assertRaises(EngineError) as ctx:
                     freeze_contract(
                         "corp-default",
@@ -212,6 +241,20 @@ class TestPresetsThemesDistill(unittest.TestCase):
             validate_theme_dict(bad_ibcs)
         self.assertEqual(ctx4.exception.code, "THEME_VALIDATION_FAILED")
 
+        # 2e. Out-of-range theme budget (negative / >100 even when sum==100)
+        oob_budget = _valid_theme_dict("oob-budget")
+        oob_budget["budget_ratio"] = {"bg_neutral": 110, "neutral": -15, "accent": 5}
+        with self.assertRaises(EngineError) as ctx5:
+            validate_theme_dict(oob_budget)
+        self.assertEqual(ctx5.exception.code, "THEME_VALIDATION_FAILED")
+
+        # 2f. String "false" for series_patterns_or_markers must be rejected (strict bool required)
+        str_bool_theme = _valid_theme_dict("str-bool-theme")
+        str_bool_theme["dual_encoding"]["series_patterns_or_markers"] = "false"
+        with self.assertRaises(EngineError) as ctx6:
+            validate_theme_dict(str_bool_theme)
+        self.assertEqual(ctx6.exception.code, "THEME_VALIDATION_FAILED")
+
     # ------------------------------------------------------------------
     # 3. Multi-client theme hot-swap & canonical hash isolation
     # ------------------------------------------------------------------
@@ -269,7 +312,7 @@ class TestPresetsThemesDistill(unittest.TestCase):
     # 4. Unregistered alias, path traversal, symlink escape, and .pptm/macro rejection
     # ------------------------------------------------------------------
     def test_04_alias_path_traversal_symlink_and_macro_rejection(self) -> None:
-        templates_dir = PROJECT_ROOT / "templates"
+        templates_dir = self._isolated_templates_dir()
         reg_before = registry_path().read_bytes()
         entries_before = sorted(p.name for p in templates_dir.iterdir())
 
@@ -331,8 +374,9 @@ class TestPresetsThemesDistill(unittest.TestCase):
     # 5. Corrupt PPTX, duplicate alias guard, and --force transactional rollback
     # ------------------------------------------------------------------
     def test_05_corrupt_pptx_duplicate_guard_and_force_rollback(self) -> None:
-        staging_root = PROJECT_ROOT / "templates" / ".staging"
-        backup_root = PROJECT_ROOT / "templates" / ".backup"
+        templates_dir = self._isolated_templates_dir()
+        staging_root = templates_dir / ".staging"
+        backup_root = templates_dir / ".backup"
         reg_file = registry_path()
 
         # 5a. Corrupt zip bytes -> DISTILL_FAILED & staging cleaned
@@ -341,8 +385,8 @@ class TestPresetsThemesDistill(unittest.TestCase):
         with self.assertRaises(EngineError) as ctx_corrupt:
             distill_template(corrupt_pptx, alias="test-corrupt", allowed_roots=[self.ws])
         self.assertEqual(ctx_corrupt.exception.code, "DISTILL_FAILED")
-        self.assertFalse((PROJECT_ROOT / "templates" / "test-corrupt").exists())
-        leftover = [p for p in staging_root.iterdir() if p.name.startswith("test-corrupt")]
+        self.assertFalse((templates_dir / "test-corrupt").exists())
+        leftover = [p for p in staging_root.iterdir() if p.name.startswith("test-corrupt")] if staging_root.exists() else []
         self.assertEqual(leftover, [])
 
         # 5b. Existing alias without force=True -> TEMPLATE_EXISTS
@@ -352,18 +396,17 @@ class TestPresetsThemesDistill(unittest.TestCase):
         self.assertEqual(ctx_dup.exception.code, "TEMPLATE_EXISTS")
 
         # 5c. Existing alias with force=True + corrupt source -> fail closed, bytes untouched
-        corp_before = _snapshot_dir_hashes(PROJECT_ROOT / "templates" / "corp-default")
+        corp_before = _snapshot_dir_hashes(templates_dir / "corp-default")
         reg_before = reg_file.read_bytes()
         with self.assertRaises(EngineError) as ctx_force_corrupt:
             distill_template(corrupt_pptx, alias="corp-default", force=True, allowed_roots=[self.ws])
         self.assertEqual(ctx_force_corrupt.exception.code, "DISTILL_FAILED")
-        self.assertEqual(_snapshot_dir_hashes(PROJECT_ROOT / "templates" / "corp-default"), corp_before)
+        self.assertEqual(_snapshot_dir_hashes(templates_dir / "corp-default"), corp_before)
         self.assertEqual(reg_file.read_bytes(), reg_before)
 
         # 5d. Mid-commit failure with force=True on a disposable alias -> full backup rollback
-        self._backup_registry_and_alias("test-rollback")
         distill_template(valid_pptx, alias="test-rollback", allowed_roots=[self.ws])
-        rb_dir = PROJECT_ROOT / "templates" / "test-rollback"
+        rb_dir = templates_dir / "test-rollback"
         rb_before = _snapshot_dir_hashes(rb_dir)
         rb_reg_before = reg_file.read_bytes()
 
@@ -384,7 +427,8 @@ class TestPresetsThemesDistill(unittest.TestCase):
 
         self.assertEqual(_snapshot_dir_hashes(rb_dir), rb_before)
         self.assertEqual(reg_file.read_bytes(), rb_reg_before)
-        self.assertFalse(any(p.name.startswith("test-rollback") for p in staging_root.iterdir()))
+        if staging_root.exists():
+            self.assertFalse(any(p.name.startswith("test-rollback") for p in staging_root.iterdir()))
         if backup_root.exists():
             self.assertFalse(any(p.name.startswith("test-rollback") for p in backup_root.iterdir()))
 
@@ -392,14 +436,14 @@ class TestPresetsThemesDistill(unittest.TestCase):
     # 6. Multi-layout deduplication & 6-zone lock + svg_quality_checker.py --template-mode
     # ------------------------------------------------------------------
     def test_06_layout_dedup_6zone_lock_and_svg_quality_checker(self) -> None:
-        self._backup_registry_and_alias("test-dedup")
+        templates_dir = self._isolated_templates_dir()
         fixture = _build_fixture_pptx(self.ws / "dedup_fixture.pptx", duplicate_layouts=True, font_name="PingFang SC")
 
         res = distill_template(fixture, alias="test-dedup", allowed_roots=[self.ws])
         self.assertTrue(res["ok"])
         self.assertLess(res["unique_layout_count"], res["raw_layout_count"])
 
-        tdir = PROJECT_ROOT / "templates" / "test-dedup"
+        tdir = templates_dir / "test-dedup"
         tokens = json.loads((tdir / "tokens.json").read_text(encoding="utf-8"))
         self.assertEqual(tokens["typography"]["svg_font_family"], "Arial, Microsoft YaHei, sans-serif")
         self.assertEqual(
@@ -423,7 +467,8 @@ class TestPresetsThemesDistill(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_07_vendor_attribution_guard_tamper_fail_closed(self) -> None:
         src_vendor = PROJECT_ROOT / "third_party" / "ppt-master" / "skills" / "ppt-master"
-        staging_root = PROJECT_ROOT / "templates" / ".staging"
+        templates_dir = self._isolated_templates_dir()
+        staging_root = templates_dir / ".staging"
         fixture = _build_fixture_pptx(self.ws / "vendor_test.pptx")
 
         for target_file in ("LICENSE", "SKILL.md"):
@@ -451,8 +496,9 @@ class TestPresetsThemesDistill(unittest.TestCase):
                     with self.assertRaises(EngineError) as ctx_d:
                         distill_template(fixture, alias="test-tamper", allowed_roots=[self.ws])
                     self.assertEqual(ctx_d.exception.code, "VENDOR_INTEGRITY_FAILED")
-                    self.assertFalse((PROJECT_ROOT / "templates" / "test-tamper").exists())
-                    self.assertFalse(any(p.name.startswith("test-tamper") for p in staging_root.iterdir()))
+                    self.assertFalse((templates_dir / "test-tamper").exists())
+                    if staging_root.exists():
+                        self.assertFalse(any(p.name.startswith("test-tamper") for p in staging_root.iterdir()))
                 finally:
                     if old_env is None:
                         os.environ.pop("PPT_MASTER_SKILL_DIR", None)
@@ -478,6 +524,7 @@ class TestPresetsThemesDistill(unittest.TestCase):
         self.assertTrue(root.tag.endswith("svg"))
 
         # Blind-review regression: XXE inside .pptx archive blocked before ppt-master
+        self._isolated_templates_dir()
         with tempfile.TemporaryDirectory() as tmp:
             xxe_pptx = Path(tmp) / "xxe.pptx"
             with zipfile.ZipFile(xxe_pptx, "w") as zf:
@@ -497,6 +544,65 @@ class TestPresetsThemesDistill(unittest.TestCase):
         from ppt_expert_engine.distill import _map_pattern_for_layout
         self.assertEqual(_map_pattern_for_layout("Custom", ["chart (8)"]), ("P03_chart_insight", "core"))
         self.assertEqual(_map_pattern_for_layout("Custom", ["table (12)"]), ("P04_option_matrix", "core"))
+
+    # ------------------------------------------------------------------
+    # 9. Hardened distillation, OPC ZIP/.rels screening, and asset hash integrity
+    # ------------------------------------------------------------------
+    def test_09_hardened_distill_opc_and_asset_hash_tamper(self) -> None:
+        templates_dir = self._isolated_templates_dir()
+
+        # 9a. 4:3 PPTX rejected with UNSUPPORTED_ASPECT_RATIO
+        pptx_43 = _build_fixture_pptx(self.ws / "aspect_4_3.pptx", width_inches=10.0, height_inches=7.5)
+        with self.assertRaises(EngineError) as ctx_ar:
+            distill_template(pptx_43, alias="test-43", allowed_roots=[self.ws])
+        self.assertEqual(ctx_ar.exception.code, "UNSUPPORTED_ASPECT_RATIO")
+        self.assertFalse((templates_dir / "test-43").exists())
+
+        # 9b. Swapped title/body placeholder layouts remain distinct in layout_catalog.yaml
+        pptx_swapped = _build_fixture_pptx(self.ws / "swapped_ph.pptx", swapped_title_body=True)
+        res_sw = distill_template(pptx_swapped, alias="test-swapped", allowed_roots=[self.ws])
+        self.assertTrue(res_sw["ok"])
+        catalog = yaml.safe_load((templates_dir / "test-swapped" / "layout_catalog.yaml").read_text(encoding="utf-8"))
+        layout_ids = {item["layout_id"] for item in catalog["layouts"]}
+        self.assertIn("m0_l2", layout_ids)
+        self.assertIn("m0_l9", layout_ids)
+
+        # 9c. External .rels (TargetMode="External") rejected by validate_pptx_archive()
+        ext_rels_pptx = self.ws / "ext_rels.pptx"
+        with zipfile.ZipFile(ext_rels_pptx, "w") as zf:
+            zf.writestr("[Content_Types].xml", "<Types/>")
+            zf.writestr(
+                "ppt/slides/_rels/slide1.xml.rels",
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" '
+                'Target="https://evil.example/payload" TargetMode="External"/>'
+                "</Relationships>",
+            )
+        with self.assertRaises(EngineError) as ctx_ext_rels:
+            validate_pptx_archive(ext_rels_pptx)
+        self.assertEqual(ctx_ext_rels.exception.code, "UNSAFE_XML_EXTERNAL_REF")
+
+        # 9d. Duplicate ZIP members rejected by validate_pptx_archive()
+        dup_zip_pptx = self.ws / "dup_zip.pptx"
+        with zipfile.ZipFile(dup_zip_pptx, "w") as zf:
+            zf.writestr("[Content_Types].xml", "<Types/>")
+            zf.writestr("[Content_Types].xml", "<Types/>")
+        with self.assertRaises(EngineError) as ctx_dup_zip:
+            validate_pptx_archive(dup_zip_pptx)
+        self.assertEqual(ctx_dup_zip.exception.code, "DISTILL_FAILED")
+
+        # 9e. Tampered template asset hash rejected on freeze_contract
+        anchor_a = templates_dir / "test-swapped" / "anchors" / "anchor_a.svg"
+        anchor_a.write_text(anchor_a.read_text(encoding="utf-8") + "\n<!-- tampered -->\n", encoding="utf-8")
+        with self.assertRaises(EngineError) as ctx_tamper:
+            freeze_contract(
+                "test-swapped",
+                theme_id="corp-navy",
+                preset_id="consulting-async",
+                output_path=self.ws / "tampered_contract.json",
+                workspace_root=self.ws,
+            )
+        self.assertEqual(ctx_tamper.exception.code, "TEMPLATE_CORRUPT")
 
 
 if __name__ == "__main__":

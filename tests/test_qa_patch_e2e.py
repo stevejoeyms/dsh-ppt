@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 from pptx import Presentation
 
@@ -20,9 +22,10 @@ for p in (PROJECT_ROOT, SCRIPTS_DIR):
         sys.path.insert(0, str(p))
 
 import archive_check  # noqa: E402
-from ppt_expert_engine.compiler import build_pptx  # noqa: E402
+from run_gate import SCENARIO_EVIDENCE_MAP  # noqa: E402
+from ppt_expert_engine.compiler import build_pptx, verify_compiled_native_objects  # noqa: E402
 from ppt_expert_engine.errors import EngineError  # noqa: E402
-from ppt_expert_engine.patcher import apply_review_patch  # noqa: E402
+from ppt_expert_engine.patcher import apply_review_patch, unpack_roundtrip  # noqa: E402
 from ppt_expert_engine.qa_lint import lint_post_pptx, lint_pre_svgs, run_qa_gate  # noqa: E402
 from ppt_expert_engine.vendor import run_ppt_master_script  # noqa: E402
 from ppt_expert_engine.workflow import (  # noqa: E402
@@ -30,6 +33,7 @@ from ppt_expert_engine.workflow import (  # noqa: E402
     confirm_plan,
     init_run,
     load_run_state,
+    require_confirmed_plan,
     run_dir_for,
     save_plan,
 )
@@ -629,8 +633,10 @@ class TestQaPatchE2E(unittest.TestCase):
             self.assertEqual(res1["rework_round"], 1)
             self.assertEqual(_sha256_file(p01_path), p01_sha_initial)
             p02_sha_r1 = _sha256_file(p02_path)
+            p02_meta_r1 = json.loads((rdir / "pages" / "p02" / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(p02_meta_r1["svg_sha256"], p02_sha_r1)
 
-            # Failed patch restores .review/backup/ and leaves rework_round at 1
+            # Failed patch restores .review/backup/ (both slide.svg and meta.json) and leaves rework_round at 1
             p02_bad = ws / "p02_bad.svg"
             p02_bad.write_text(
                 _valid_shape_svg(title="Invalid Patch").replace("</svg>", "<filter id='bad'/></svg>"),
@@ -641,6 +647,8 @@ class TestQaPatchE2E(unittest.TestCase):
             self.assertEqual(ctx_bad.exception.code, "PRE_GATE_FAILED")
             self.assertTrue((rdir / ".review" / "backup" / "round_2" / "p02.svg").exists())
             self.assertEqual(_sha256_file(p02_path), p02_sha_r1)
+            p02_meta_after_fail = json.loads((rdir / "pages" / "p02" / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(p02_meta_after_fail["svg_sha256"], p02_sha_r1)
             self.assertEqual(load_run_state(rdir)["rework_round"], 1)
 
             # Round 2 patch succeeds
@@ -661,6 +669,14 @@ class TestQaPatchE2E(unittest.TestCase):
             self.assertEqual(load_run_state(rdir)["stage"], "needs_human")
             self.assertEqual(_sha256_file(p01_path), p01_sha_initial)
             self.assertEqual(_sha256_file(p02_path), p02_sha_r2)
+
+            # needs_human state blocks compile_slide and build_pptx with REWORK_CAP_EXCEEDED
+            with self.assertRaises(EngineError) as ctx_cs_blocked:
+                compile_slide(ws, "run_rework_a", "p02", p02_r3)
+            self.assertEqual(ctx_cs_blocked.exception.code, "REWORK_CAP_EXCEEDED")
+            with self.assertRaises(EngineError) as ctx_bp_blocked:
+                build_pptx(ws, "run_rework_a")
+            self.assertEqual(ctx_bp_blocked.exception.code, "REWORK_CAP_EXCEEDED")
 
             # Mode B: roundtrip_patch on a compiled 2-slide .pptx
             rdir_b, _, _ = self._setup_two_slide_run(ws, "run_rework_b", confirm=True)
@@ -710,24 +726,33 @@ class TestQaPatchE2E(unittest.TestCase):
             digest = "deadbeef" * 8
             valid_report = {
                 "schema": "openspec-gate-report-v1",
-                "runId": "gate-test",
-                "generatedAt": "2026-12-15T00:00:00Z",
-                "head": "0000000",
-                "treeDigest": digest,
-                "complete": True,
+                "run_id": "gate-test",
+                "head": "abc1234",
+                "tree_digest": digest,
                 "status": "PASS",
-                "scenarios": {f"AC-{i:02d}": "PASS" for i in range(1, 16)},
+                "steps": [{"name": "python_unittest", "status": "PASS", "returncode": 0}],
+                "scenarios": {sc: "PASS" for sc in SCENARIO_EVIDENCE_MAP},
+                "scenario_evidence": {
+                    sc: {"status": "PASS", "test": tref} for sc, tref in SCENARIO_EVIDENCE_MAP.items()
+                },
             }
             rpt_path = ws / "report.json"
             rpt_path.write_text(json.dumps(valid_report), encoding="utf-8")
-            ok, errs = archive_check.verify_gate_report(rpt_path, expected_digest=digest)
+            ok, errs = archive_check.verify_gate_report(rpt_path, expected_digest=digest, require_committed=True)
             self.assertTrue(ok, f"Expected valid gate report to pass: {errs}")
 
             bad_variants = [
-                {**valid_report, "complete": False},
+                {**valid_report, "steps": []},
+                {**valid_report, "steps": [{"name": "python_unittest", "status": "FAIL", "returncode": 1}]},
                 {**valid_report, "status": "FAIL"},
                 {**valid_report, "schema": "openspec-gate-report-v0"},
                 {**valid_report, "scenarios": {k: v for k, v in valid_report["scenarios"].items() if k != "AC-12"}},
+                {
+                    **valid_report,
+                    "scenario_evidence": {
+                        k: v for k, v in valid_report["scenario_evidence"].items() if k != "AC-12"
+                    },
+                },
             ]
             for idx, variant in enumerate(bad_variants):
                 vpath = ws / f"bad_report_{idx}.json"
@@ -735,8 +760,13 @@ class TestQaPatchE2E(unittest.TestCase):
                 v_ok, _ = archive_check.verify_gate_report(vpath, expected_digest=digest)
                 self.assertFalse(v_ok, f"Variant #{idx} should have been rejected")
 
+            uncommitted_path = ws / "uncommitted_report.json"
+            uncommitted_path.write_text(json.dumps({**valid_report, "head": "UNCOMMITTED"}), encoding="utf-8")
+            uc_ok, _ = archive_check.verify_gate_report(uncommitted_path, expected_digest=digest, require_committed=True)
+            self.assertFalse(uc_ok, "UNCOMMITTED head should be rejected when require_committed=True")
+
             drift_ok, _ = archive_check.verify_gate_report(rpt_path, expected_digest="0" * 64)
-            self.assertFalse(drift_ok, "treeDigest drift should be rejected")
+            self.assertFalse(drift_ok, "tree_digest drift should be rejected")
 
             # 6b. Track A: Pure-shape 2-slide SVG deck -> build_pptx + run_qa_gate -> PASS
             self._setup_two_slide_run(ws, "e2e_track_a", confirm=True)
@@ -775,6 +805,436 @@ class TestQaPatchE2E(unittest.TestCase):
                 any(sh.has_chart for sh in prs_b.slides[0].shapes),
                 "Expected at least one native chart shape in Track B PPTX.",
             )
+
+    def test_07_stale_export_plan_binding_and_roundtrip_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+
+            # 7a. Stale export: compile_slide after build_pptx -> run_qa_gate raises STALE_BUILD_ARTIFACT
+            rdir_stale, _, _ = self._setup_two_slide_run(ws, "run_stale", confirm=True)
+            build_pptx(ws, "run_stale")
+            updated_p01 = ws / "updated_p01.svg"
+            updated_p01.write_text(_valid_shape_svg(title="Slide One: Updated After Build"), encoding="utf-8")
+            compile_slide(ws, "run_stale", "p01", updated_p01)
+            with self.assertRaises(EngineError) as ctx_stale:
+                run_qa_gate(ws, "run_stale")
+            self.assertEqual(ctx_stale.exception.code, "STALE_BUILD_ARTIFACT")
+
+            # 7b. confirm_plan digest binding & idempotency plan-change detection
+            init_run(ws, "run_plan_bind")
+            plan_v1 = {
+                "title": "Plan V1",
+                "out_of_scope": ["Legacy data"],
+                "slides": [
+                    {"slide_id": "p01", "seq": 1, "title": "First"},
+                    {"slide_id": "p02", "seq": 2, "title": "Second"},
+                ],
+            }
+            save_plan(ws, "run_plan_bind", plan_v1)
+            c1 = confirm_plan(ws, "run_plan_bind", caller_op_id="op-confirm-1")
+            self.assertTrue(c1["ok"])
+            # Same plan + same caller_op_id is idempotent
+            self.assertEqual(confirm_plan(ws, "run_plan_bind", caller_op_id="op-confirm-1"), c1)
+
+            # Modifying plan and re-using same confirm caller_op_id raises IDEMPOTENCY_CONFLICT
+            plan_v2 = {
+                "title": "Plan V1",
+                "out_of_scope": ["Legacy data"],
+                "slides": [
+                    {"slide_id": "p02", "seq": 1, "title": "Second"},
+                    {"slide_id": "p01", "seq": 2, "title": "First"},
+                ],
+            }
+            save_plan(ws, "run_plan_bind", plan_v2)
+            with self.assertRaises(EngineError) as ctx_conf_idemp:
+                confirm_plan(ws, "run_plan_bind", caller_op_id="op-confirm-1")
+            self.assertEqual(ctx_conf_idemp.exception.code, "IDEMPOTENCY_CONFLICT")
+
+            # Confirm v2 with new op_id, then tamper slide order directly on disk -> PLAN_NOT_CONFIRMED
+            confirm_plan(ws, "run_plan_bind", caller_op_id="op-confirm-2")
+            rdir_pb = run_dir_for(ws, "run_plan_bind")
+            p01_svg = ws / "pb_p01.svg"
+            p02_svg = ws / "pb_p02.svg"
+            p01_svg.write_text(_valid_shape_svg(title="PB One"), encoding="utf-8")
+            p02_svg.write_text(_valid_shape_svg(title="PB Two"), encoding="utf-8")
+            compile_slide(ws, "run_plan_bind", "p01", p01_svg)
+            compile_slide(ws, "run_plan_bind", "p02", p02_svg)
+
+            plan_file = rdir_pb / "storyline_plan.json"
+            tampered_plan = json.loads(plan_file.read_text(encoding="utf-8"))
+            tampered_plan["slides"] = list(reversed(tampered_plan["slides"]))
+            plan_file.write_text(json.dumps(tampered_plan), encoding="utf-8")
+            with self.assertRaises(EngineError) as ctx_req:
+                require_confirmed_plan(rdir_pb)
+            self.assertEqual(ctx_req.exception.code, "PLAN_NOT_CONFIRMED")
+            with self.assertRaises(EngineError) as ctx_bp_tamper:
+                build_pptx(ws, "run_plan_bind")
+            self.assertEqual(ctx_bp_tamper.exception.code, "PLAN_NOT_CONFIRMED")
+
+            # 7c. unpack_roundtrip paths + roundtrip persistence across run_qa_gate -> build_pptx -> 2nd roundtrip_patch
+            self._setup_two_slide_run(ws, "run_rt_persist", confirm=True)
+            built_init = build_pptx(ws, "run_rt_persist")
+            unpacked = unpack_roundtrip(ws, "run_rt_persist")
+            self.assertTrue(unpacked["ok"])
+            self.assertEqual(len(unpacked["slides"]), 2)
+            for idx, sp in enumerate(unpacked["slides"], start=1):
+                p = Path(sp)
+                self.assertTrue(p.is_file())
+                self.assertEqual(p.parent.name, "authoring-svg-flat")
+                self.assertEqual(p.name, f"slide_{idx:02d}.svg")
+
+            rt_s2_svg = Path(unpacked["slides"][1]).read_text(encoding="utf-8")
+            rt_patch1 = ws / "rt_persist_r1.svg"
+            rt_patch1.write_text(rt_s2_svg.replace("Slide Two: Detail", "Slide Two: Fixed"), encoding="utf-8")
+            res_rt1 = apply_review_patch(
+                ws,
+                "run_rt_persist",
+                [{"slide_number": 2, "svg_path": str(rt_patch1)}],
+                mode="roundtrip_patch",
+                source_pptx=built_init["output_pptx"],
+            )
+            self.assertTrue(res_rt1["ok"])
+            qa_rt1 = run_qa_gate(ws, "run_rt_persist")
+            self.assertEqual(qa_rt1["status"], "PASS")
+
+            # Rebuild via build_pptx must preserve the roundtrip-patched text in exported PPTX XML
+            rebuilt = build_pptx(ws, "run_rt_persist")
+            with zipfile.ZipFile(rebuilt["output_pptx"], "r") as zf:
+                slide2_xml = zf.read("ppt/slides/slide2.xml").decode("utf-8")
+            self.assertIn("Slide Two: Fixed", slide2_xml)
+
+            # Second roundtrip_patch succeeds
+            unpacked2 = unpack_roundtrip(ws, "run_rt_persist", source_pptx=rebuilt["output_pptx"])
+            rt_s2_svg_2 = Path(unpacked2["slides"][1]).read_text(encoding="utf-8")
+            rt_patch2 = ws / "rt_persist_r2.svg"
+            rt_patch2.write_text(rt_s2_svg_2.replace("Slide Two: Fixed", "Slide Two: R2"), encoding="utf-8")
+            res_rt2 = apply_review_patch(
+                ws,
+                "run_rt_persist",
+                [{"slide_number": 2, "svg_path": str(rt_patch2)}],
+                mode="roundtrip_patch",
+                source_pptx=rebuilt["output_pptx"],
+            )
+            self.assertTrue(res_rt2["ok"])
+            self.assertEqual(res_rt2["rework_round"], 2)
+
+    def test_08_native_single_quote_chart_and_pre_lint_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+
+            # 8a. Single-quoted data-pptx-replace-with='chart' compiles with native /ppt/charts/chart*.xml
+            init_run(ws, "run_sq_chart")
+            save_plan(
+                ws,
+                "run_sq_chart",
+                {
+                    "title": "Single Quote Chart",
+                    "out_of_scope": ["Raw dumps"],
+                    "slides": [{"slide_id": "p01", "seq": 1, "title": "Chart"}],
+                },
+            )
+            confirm_plan(ws, "run_sq_chart")
+            sq_svg = ws / "sq_chart.svg"
+            sq_svg.write_text(
+                _valid_native_chart_svg().replace('data-pptx-replace-with="chart"', "data-pptx-replace-with='chart'"),
+                encoding="utf-8",
+            )
+            compile_slide(ws, "run_sq_chart", "p01", sq_svg)
+            built = build_pptx(ws, "run_sq_chart")
+            self.assertTrue(built["native_charts_and_tables"])
+            with zipfile.ZipFile(built["output_pptx"], "r") as zf:
+                chart_xmls = [n for n in zf.namelist() if n.startswith("ppt/charts/chart") and n.endswith(".xml")]
+            self.assertGreaterEqual(len(chart_xmls), 1)
+
+            # verify_compiled_native_objects raises NATIVE_OBJECT_DEGRADED if charts are missing
+            stripped_pptx = ws / "no_charts.pptx"
+            with zipfile.ZipFile(built["output_pptx"], "r") as zin, zipfile.ZipFile(stripped_pptx, "w") as zout:
+                for item in zin.infolist():
+                    if not item.filename.startswith("ppt/charts/"):
+                        zout.writestr(item, zin.read(item.filename))
+            with self.assertRaises(EngineError) as ctx_deg:
+                verify_compiled_native_objects(stripped_pptx, {"p01": ["chart"]})
+            self.assertEqual(ctx_deg.exception.code, "NATIVE_OBJECT_DEGRADED")
+
+            # 8b. lint_pre_svgs passes on corp-default anchors and handles tspan, text-anchor, dark-card, px font-size
+            rdir = run_dir_for(ws, "run_sq_chart", create=False)
+            contract = json.loads((rdir / "design_contract.json").read_text(encoding="utf-8"))
+            anchors = [
+                PROJECT_ROOT / "templates" / "corp-default" / "anchors" / "anchor_a.svg",
+                PROJECT_ROOT / "templates" / "corp-default" / "anchors" / "anchor_b.svg",
+            ]
+            anc_res = lint_pre_svgs(anchors, contract, run_vendor_checker=False)
+            self.assertTrue(anc_res["ok"], f"Anchor lint failed: {anc_res}")
+
+            edge_svg = ws / "edge_cases.svg"
+            edge_svg.write_text(
+                """<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080"
+     font-family="Arial, Microsoft YaHei, sans-serif">
+  <rect id="bg_canvas" x="0" y="0" width="1920" height="1080" fill="#FFFFFF" />
+  <g id="zone_nav_bar" data-pptx-bounds="80,28,1200,28">
+    <text x="80" y="48" font-size="14px" fill="#4A5568">SECTION 01 | EDGE</text>
+  </g>
+  <g id="zone_status_badge" data-pptx-bounds="1620,28,220,30">
+    <rect x="1620" y="28" width="220" height="30" fill="#F4F6F9" />
+    <text x="1820" y="49" font-size="14px" text-anchor="end" fill="#4A5568">Verified</text>
+  </g>
+  <g id="zone_title_band" data-pptx-bounds="80,64,1520,76">
+    <text x="840" y="102" font-size="30px" text-anchor="middle" font-weight="bold" fill="#1A202C">Centered Title</text>
+  </g>
+  <g id="zone_subtitle_scope" data-pptx-bounds="80,146,1760,34">
+    <text x="80" y="168" font-size="16px" fill="#4A5568">Scope: Edge validation</text>
+  </g>
+  <g id="zone_canvas_body" data-pptx-bounds="80,196,1760,804">
+    <rect x="80" y="216" width="1760" height="720" fill="#F4F6F9" />
+    <rect x="110" y="246" width="600" height="240" fill="#1A202C" />
+    <text x="140" y="295" font-size="18px" fill="#FFFFFF"><tspan x="140">Dark card line one</tspan><tspan x="140" dy="26">Dark card line two</tspan></text>
+  </g>
+  <g id="zone_footer_source" data-pptx-bounds="80,1018,1760,38">
+    <text x="80" y="1040" font-size="13px" fill="#4A5568">Source: Edge Suite</text>
+  </g>
+</svg>
+""",
+                encoding="utf-8",
+            )
+            edge_res = lint_pre_svgs([edge_svg], contract, run_vendor_checker=False)
+            self.assertTrue(edge_res["ok"], f"Edge SVG lint failed: {edge_res}")
+
+    def test_09_cli_error_containment_and_get_asset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            init_run(ws, "run_cli")
+
+            # Malformed inline JSON -> structured INVALID_JSON, no Python traceback
+            p_bad_json = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "ppt_expert_engine.cli",
+                    "--host-workspace",
+                    str(ws),
+                    "save-plan",
+                    "--workspace",
+                    str(ws),
+                    "--run-id",
+                    "run_cli",
+                    "--plan",
+                    "{not-valid-json",
+                ],
+                cwd=PROJECT_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_bad_json.returncode, 2)
+            self.assertNotIn("Traceback", p_bad_json.stderr)
+            self.assertNotIn("Traceback", p_bad_json.stdout)
+            err_json = json.loads(p_bad_json.stdout)
+            self.assertFalse(err_json["ok"])
+            self.assertEqual(err_json["error_code"], "INVALID_JSON")
+
+            # qa-lint --target outside workspace -> INVALID_PATH
+            outside_file = Path(tempfile.gettempdir()) / "outside_target.svg"
+            p_oob = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "ppt_expert_engine.cli",
+                    "--host-workspace",
+                    str(ws),
+                    "qa-lint",
+                    "--stage",
+                    "pre",
+                    "--workspace",
+                    str(ws),
+                    "--run-id",
+                    "run_cli",
+                    "--target",
+                    str(outside_file),
+                ],
+                cwd=PROJECT_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_oob.returncode, 2)
+            oob_json = json.loads(p_oob.stdout)
+            self.assertFalse(oob_json["ok"])
+            self.assertEqual(oob_json["error_code"], "INVALID_PATH")
+
+            # get-asset --path presets/storyline_blueprints.md -> succeeds
+            p_asset = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "ppt_expert_engine.cli",
+                    "--host-workspace",
+                    str(ws),
+                    "get-asset",
+                    "--path",
+                    "presets/storyline_blueprints.md",
+                ],
+                cwd=PROJECT_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_asset.returncode, 0, msg=p_asset.stderr)
+            asset_json = json.loads(p_asset.stdout)
+            self.assertTrue(asset_json["ok"])
+            self.assertEqual(asset_json["path"], "presets/storyline_blueprints.md")
+            self.assertTrue(len(asset_json["content"]) > 0)
+
+    def test_10_remediation_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+
+            # 10a. verify_compiled_native_objects: unreferenced orphan ppt/charts/chart99.xml raises NATIVE_OBJECT_DEGRADED
+            self._setup_two_slide_run(ws, "run_orphan_chart", confirm=True)
+            built_orphan_base = build_pptx(ws, "run_orphan_chart")
+            orphan_pptx = ws / "orphan_chart.pptx"
+            with zipfile.ZipFile(built_orphan_base["output_pptx"], "r") as zin, zipfile.ZipFile(orphan_pptx, "w") as zout:
+                for item in zin.infolist():
+                    zout.writestr(item, zin.read(item.filename))
+                zout.writestr(
+                    "ppt/charts/chart99.xml",
+                    '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/>',
+                )
+            with self.assertRaises(EngineError) as ctx_orphan:
+                verify_compiled_native_objects(orphan_pptx, {"p01": ["chart"]}, ordered_slide_ids=["p01", "p02"])
+            self.assertEqual(ctx_orphan.exception.code, "NATIVE_OBJECT_DEGRADED")
+
+            # 10b. save_plan rejects seq: None (INVALID_PLAN)
+            init_run(ws, "run_seq_none")
+            with self.assertRaises(EngineError) as ctx_seq:
+                save_plan(
+                    ws,
+                    "run_seq_none",
+                    {
+                        "title": "Null Seq Plan",
+                        "out_of_scope": ["Legacy footnotes"],
+                        "slides": [{"slide_id": "p01", "seq": None, "title": "Slide 1"}],
+                    },
+                )
+            self.assertEqual(ctx_seq.exception.code, "INVALID_PLAN")
+
+            # 10c. Re-saving identical plan clears confirmation; old confirm op_id raises IDEMPOTENCY_CONFLICT; new op_id re-confirms and restores confirmed_plan_sha256
+            init_run(ws, "run_resave_confirm")
+            rdir_rc = run_dir_for(ws, "run_resave_confirm", create=False)
+            identical_plan = {
+                "title": "Identical Plan",
+                "out_of_scope": ["Legacy footnotes"],
+                "slides": [{"slide_id": "p01", "seq": 1, "title": "Slide 1"}],
+            }
+            save_plan(ws, "run_resave_confirm", identical_plan)
+            c_first = confirm_plan(ws, "run_resave_confirm", caller_op_id="op-rc-1")
+            expected_sha = c_first["confirmed_plan_sha256"]
+            self.assertEqual(load_run_state(rdir_rc)["confirmed_plan_sha256"], expected_sha)
+
+            save_plan(ws, "run_resave_confirm", identical_plan)
+            state_after_resave = load_run_state(rdir_rc)
+            self.assertEqual(state_after_resave["stage"], "planned")
+            self.assertNotIn("confirmed_plan_sha256", state_after_resave)
+            with self.assertRaises(EngineError) as ctx_unconfirmed:
+                require_confirmed_plan(rdir_rc)
+            self.assertEqual(ctx_unconfirmed.exception.code, "PLAN_NOT_CONFIRMED")
+
+            with self.assertRaises(EngineError) as ctx_old_op:
+                confirm_plan(ws, "run_resave_confirm", caller_op_id="op-rc-1")
+            self.assertEqual(ctx_old_op.exception.code, "IDEMPOTENCY_CONFLICT")
+            self.assertNotIn("confirmed_plan_sha256", load_run_state(rdir_rc))
+
+            c_reconfirm = confirm_plan(ws, "run_resave_confirm", caller_op_id="op-rc-2")
+            self.assertTrue(c_reconfirm["ok"])
+            self.assertEqual(c_reconfirm["confirmed_plan_sha256"], expected_sha)
+            self.assertEqual(load_run_state(rdir_rc)["confirmed_plan_sha256"], expected_sha)
+            self.assertEqual(load_run_state(rdir_rc)["stage"], "confirmed")
+
+            # 10d. After hitting REWORK_CAP_EXCEEDED (stage == "needs_human"), run_qa_gate raises REWORK_CAP_EXCEEDED and leaves stage == "needs_human"
+            rdir_cap, _, _ = self._setup_two_slide_run(ws, "run_cap_qa", confirm=True)
+            build_pptx(ws, "run_cap_qa")
+            for round_idx in (1, 2, 3):
+                p_svg = ws / f"cap_p02_r{round_idx}.svg"
+                p_svg.write_text(_valid_shape_svg(title=f"Cap Round {round_idx}"), encoding="utf-8")
+                if round_idx < 3:
+                    apply_review_patch(ws, "run_cap_qa", [{"slide_id": "p02", "svg_path": str(p_svg)}], mode="svg_patch")
+                else:
+                    with self.assertRaises(EngineError) as ctx_cap3:
+                        apply_review_patch(ws, "run_cap_qa", [{"slide_id": "p02", "svg_path": str(p_svg)}], mode="svg_patch")
+                    self.assertEqual(ctx_cap3.exception.code, "REWORK_CAP_EXCEEDED")
+            self.assertEqual(load_run_state(rdir_cap)["stage"], "needs_human")
+            with self.assertRaises(EngineError) as ctx_qa_cap:
+                run_qa_gate(ws, "run_cap_qa")
+            self.assertEqual(ctx_qa_cap.exception.code, "REWORK_CAP_EXCEEDED")
+            self.assertEqual(load_run_state(rdir_cap)["stage"], "needs_human")
+
+            # 10e. lint_pre_svgs catches shifted <tspan x="1400" y="300" fill="#1A202C"> onto dark #1A202C rect
+            contract = json.loads((rdir_cap / "design_contract.json").read_text(encoding="utf-8"))
+            tspan_shift_svg = ws / "tspan_shift.svg"
+            tspan_shift_svg.write_text(
+                """<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080"
+     font-family="Arial, Microsoft YaHei, sans-serif">
+  <rect id="bg_canvas" x="0" y="0" width="1920" height="1080" fill="#FFFFFF" />
+  <g id="zone_nav_bar" data-pptx-bounds="80,28,1200,28">
+    <text x="80" y="48" font-size="14" fill="#4A5568">SECTION 01 | TSPAN</text>
+  </g>
+  <g id="zone_status_badge" data-pptx-bounds="1620,28,220,30">
+    <rect x="1620" y="28" width="220" height="30" fill="#F4F6F9" />
+    <text x="1636" y="49" font-size="14" fill="#4A5568">Verified</text>
+  </g>
+  <g id="zone_title_band" data-pptx-bounds="80,64,1520,76">
+    <text x="80" y="102" font-size="30" font-weight="bold" fill="#1A202C">Shifted Tspan Contrast Check</text>
+  </g>
+  <g id="zone_subtitle_scope" data-pptx-bounds="80,146,1760,34">
+    <text x="80" y="168" font-size="16" fill="#4A5568">Scope: Tspan coordinate resolution</text>
+  </g>
+  <g id="zone_canvas_body" data-pptx-bounds="80,196,1760,804">
+    <rect x="1300" y="240" width="460" height="200" fill="#1A202C" />
+    <text x="100" y="300" font-size="18" fill="#1A202C"><tspan x="1400" y="300" fill="#1A202C">Dark on dark</tspan></text>
+  </g>
+  <g id="zone_footer_source" data-pptx-bounds="80,1018,1760,38">
+    <text x="80" y="1040" font-size="13" fill="#4A5568">Source: Test</text>
+  </g>
+</svg>
+""",
+                encoding="utf-8",
+            )
+            tspan_res = lint_pre_svgs([tspan_shift_svg], contract, run_vendor_checker=False)
+            self.assertFalse(tspan_res["ok"])
+            self.assertIn("WCAG_CONTRAST_FAIL", {f["rule_id"] for f in tspan_res["findings"]})
+
+            # 10f. Failed post_lint inside apply_review_patch(..., mode="svg_patch") restores export_pptx, slide.svg, meta.json, run_state.json, build_manifest.json
+            rdir_rb, _, _ = self._setup_two_slide_run(ws, "run_post_rollback", confirm=True)
+            built_rb = build_pptx(ws, "run_post_rollback")
+            export_path = Path(built_rb["output_pptx"])
+            p02_svg_path = rdir_rb / "pages" / "p02" / "slide.svg"
+            p02_meta_path = rdir_rb / "pages" / "p02" / "meta.json"
+            state_path = rdir_rb / "run_state.json"
+            bm_path = rdir_rb / "build_manifest.json"
+
+            prev_export_bytes = export_path.read_bytes()
+            prev_svg_bytes = p02_svg_path.read_bytes()
+            prev_meta_bytes = p02_meta_path.read_bytes()
+            prev_state_bytes = state_path.read_bytes()
+            prev_bm_bytes = bm_path.read_bytes()
+
+            p02_new = ws / "rb_p02.svg"
+            p02_new.write_text(_valid_shape_svg(title="Slide Two: Should Rollback"), encoding="utf-8")
+            with mock.patch(
+                "ppt_expert_engine.patcher.lint_post_pptx",
+                return_value={
+                    "ok": False,
+                    "stage": "post",
+                    "findings": [{"page_id": "slide2", "rule_id": "FORCED_POST_FAIL", "message": "forced post lint failure"}],
+                },
+            ):
+                with self.assertRaises(EngineError) as ctx_post_rb:
+                    apply_review_patch(ws, "run_post_rollback", [{"slide_id": "p02", "svg_path": str(p02_new)}], mode="svg_patch")
+                self.assertEqual(ctx_post_rb.exception.code, "POST_GATE_FAILED")
+
+            self.assertEqual(export_path.read_bytes(), prev_export_bytes)
+            self.assertEqual(p02_svg_path.read_bytes(), prev_svg_bytes)
+            self.assertEqual(p02_meta_path.read_bytes(), prev_meta_bytes)
+            self.assertEqual(state_path.read_bytes(), prev_state_bytes)
+            self.assertEqual(bm_path.read_bytes(), prev_bm_bytes)
 
 
 if __name__ == "__main__":
