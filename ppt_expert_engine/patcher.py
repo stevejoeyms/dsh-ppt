@@ -10,7 +10,12 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .compiler import build_pptx, detect_expected_native_objects, verify_compiled_native_objects
+from .compiler import (
+    build_pptx,
+    detect_expected_native_objects,
+    parse_roundtrip_receipt,
+    verify_compiled_native_objects,
+)
 from .errors import EngineError
 from .qa_lint import lint_post_pptx, lint_pre_svgs, run_qa_gate
 from .security import (
@@ -35,6 +40,7 @@ from .workflow import (
     run_dir_for,
     run_lock,
     save_run_state,
+    slide_svg_sort_key,
     verify_contract_integrity,
 )
 
@@ -85,7 +91,7 @@ def unpack_roundtrip(
                 {"stderr": proc.stderr.strip()[-400:]},
             )
         flat_dir = unpack_dir / "authoring-svg-flat"
-        svgs = sorted(flat_dir.glob("slide_*.svg"))
+        svgs = sorted(flat_dir.glob("slide_*.svg"), key=slide_svg_sort_key)
         if not svgs:
             shutil.rmtree(unpack_dir, ignore_errors=True)
             raise EngineError("ROUNDTRIP_UNPACK_FAILED", "No authoring-svg-flat/slide_*.svg emitted.")
@@ -113,13 +119,54 @@ def apply_review_patch(
         contract = verify_contract_integrity(rdir)
         plan_doc = require_confirmed_plan(rdir, state)
 
+        ws = Path(workspace_root).resolve()
+        allowed = [ws, project_root()]
+
+        patch_content_hashes: list[dict[str, Any]] = []
+        if isinstance(target_patches, list):
+            for item in target_patches:
+                if isinstance(item, dict) and item.get("svg_path"):
+                    try:
+                        p_res = resolve_contained_path(item["svg_path"], allowed)
+                        p_sha = _sha256_file(p_res) if p_res.is_file() else None
+                    except EngineError:
+                        p_sha = None
+                    patch_content_hashes.append(
+                        {
+                            "slide_id": item.get("slide_id"),
+                            "slide_number": item.get("slide_number"),
+                            "svg_path": str(item.get("svg_path")),
+                            "svg_sha256": p_sha,
+                        }
+                    )
+                else:
+                    patch_content_hashes.append({"raw": item})
+
+        src_sha = None
+        if source_pptx:
+            try:
+                sp_res = resolve_contained_path(source_pptx, allowed)
+                if sp_res.is_file():
+                    src_sha = _sha256_file(sp_res)
+            except EngineError:
+                src_sha = None
+
         req_payload = {
             "mode": mode,
             "target_patches": target_patches,
+            "patch_content_hashes": patch_content_hashes,
             "source_pptx": str(source_pptx) if source_pptx else None,
+            "source_pptx_sha256": src_sha,
         }
         cached = _check_idempotency(state, "apply-review-patch", caller_op_id, req_payload)
         if cached is not None:
+            cur_r = int(state.get("rework_round", 0))
+            rec_r = cached.get("rework_round")
+            if isinstance(rec_r, int) and cur_r not in {rec_r, max(0, rec_r - 1)}:
+                raise EngineError(
+                    "IDEMPOTENCY_CONFLICT",
+                    f"caller_op_id '{caller_op_id}' belongs to rework_round={rec_r}, current={cur_r}.",
+                )
             return cached
 
         max_rounds = _effective_max_rework_rounds(contract)
@@ -135,9 +182,6 @@ def apply_review_patch(
 
         if not isinstance(target_patches, list) or not target_patches:
             raise EngineError("INVALID_PATCH_REQUEST", "target_patches must be a non-empty list.")
-
-        ws = Path(workspace_root).resolve()
-        allowed = [ws, project_root()]
 
         if mode == "svg_patch":
             if state.get("authoritative_mode") == "pptx_roundtrip":
@@ -311,13 +355,13 @@ def apply_review_patch(
                     )
 
                 flat_dir = rt_ws / "authoring-svg-flat"
-                all_slide_svgs = sorted(flat_dir.glob("slide_*.svg"))
+                all_slide_svgs = sorted(flat_dir.glob("slide_*.svg"), key=slide_svg_sort_key)
                 if not all_slide_svgs:
                     raise EngineError("ROUNDTRIP_UNPACK_FAILED", "No authoring-svg-flat/slide_*.svg emitted.")
 
                 ordered_plan = sorted(
                     plan_doc.get("slides", []),
-                    key=lambda s: (s.get("seq", 999), s["slide_id"]),
+                    key=lambda s: (s.get("seq", 10**9), slide_svg_sort_key(Path(str(s["slide_id"])))),
                 )
                 if len(all_slide_svgs) != len(ordered_plan):
                     raise EngineError(
@@ -396,10 +440,17 @@ def apply_review_patch(
                     expected_native,
                     ordered_slide_ids=[sid for sid, _ in slide_pairs],
                 )
+                target_slide_nums = {int(item["slide_number"]) for item in target_patches}
+                rt_receipt = parse_roundtrip_receipt(
+                    rt_ws,
+                    tmp_out.stem,
+                    expected_slide_count=len(all_slide_svgs),
+                    target_slide_numbers=target_slide_nums,
+                )
 
                 out_pptx = rdir / "exports" / f"{run_id}_patched_r{next_round}.pptx"
-                atomic_write_bytes(out_pptx, tmp_out.read_bytes())
-                export_sha = file_sha256(out_pptx)
+                tmp_bytes = tmp_out.read_bytes()
+                export_sha = hashlib.sha256(tmp_bytes).hexdigest()
 
                 ordered_manifest = [
                     {"slide_id": sid, "svg_sha256": file_sha256(sp)} for sid, sp in slide_pairs
@@ -411,6 +462,7 @@ def apply_review_patch(
                     "revision": new_rev,
                     "authoritative_mode": "pptx_roundtrip",
                     "active_roundtrip_dir": str(rt_ws),
+                    "roundtrip_receipt": rt_receipt,
                     "contract_sha256": state["contract_sha256"],
                     "confirmed_plan_sha256": canonical_plan_sha256(plan_doc),
                     "ordered_slides": ordered_manifest,
@@ -420,16 +472,31 @@ def apply_review_patch(
                     "actual_native_counts": native_counts,
                     "stale": False,
                 }
-                atomic_write_json(rdir / "build_manifest.json", manifest)
+                cand_state = {
+                    **state,
+                    "revision": new_rev,
+                    "authoritative_mode": "pptx_roundtrip",
+                    "active_roundtrip_dir": str(rt_ws),
+                    "rework_round": next_round,
+                    "export_pptx": str(out_pptx),
+                    "qa_passed": False,
+                    "last_build_manifest_sha256": canonical_sha256(manifest),
+                }
+                qa_res = run_qa_gate(
+                    workspace_root,
+                    run_id,
+                    candidate_state=cand_state,
+                    candidate_manifest=manifest,
+                    candidate_pptx=tmp_out,
+                    commit=False,
+                )
+                qa_report = {k: v for k, v in qa_res.items() if k != "ok"}
 
-                state["revision"] = new_rev
-                state["authoritative_mode"] = "pptx_roundtrip"
-                state["active_roundtrip_dir"] = str(rt_ws)
-                state["rework_round"] = next_round
-                state["stage"] = "rework_applied"
-                state["export_pptx"] = str(out_pptx)
-                state["qa_passed"] = False
-                state["last_build_manifest_sha256"] = canonical_sha256(manifest)
+                # Candidate QA certified in isolated rt_ws; now commit active artifacts, with run_state.json last.
+                atomic_write_bytes(out_pptx, tmp_bytes)
+                atomic_write_json(rdir / "build_manifest.json", manifest)
+                atomic_write_json(rdir / "qa_report.json", qa_report)
+
                 result = {
                     "ok": True,
                     "mode": mode,
@@ -439,10 +506,13 @@ def apply_review_patch(
                     "locked_slides": sorted(non_target_rt.keys()),
                     "output_pptx": str(out_pptx),
                     "export_sha256": export_sha,
+                    "roundtrip_receipt": rt_receipt,
                 }
                 atomic_write_json(rdir / "review_patch_request.json", {**req_payload, "result": result, "status": "applied"})
-                _record_idempotency(state, "apply-review-patch", caller_op_id, req_payload, result)
-                save_run_state(rdir, state)
+                cand_state["stage"] = "rework_applied"
+                cand_state["qa_passed"] = True
+                _record_idempotency(cand_state, "apply-review-patch", caller_op_id, req_payload, result)
+                save_run_state(rdir, cand_state)
                 return result
             except Exception:
                 shutil.rmtree(rt_ws, ignore_errors=True)

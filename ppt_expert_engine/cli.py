@@ -14,6 +14,7 @@ from .distill import distill_template
 from .errors import EngineError
 from .patcher import apply_review_patch, unpack_roundtrip
 from .qa_lint import lint_post_pptx, lint_pre_svgs, run_qa_gate
+from .render_preview import render_pptx_preview
 from .security import project_root, resolve_contained_path
 from .theme_validator import load_and_validate_theme
 from .workflow import (
@@ -24,6 +25,8 @@ from .workflow import (
     load_run_state,
     run_dir_for,
     save_plan,
+    save_review_report,
+    slide_svg_sort_key,
     verify_contract_integrity,
 )
 
@@ -150,6 +153,16 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--source-pptx", default=None)
     ap.add_argument("--op-id", default=None)
 
+    sr = sub.add_parser("save-review-report", help="Persist blind review Adoption Table into review_report.json")
+    sr.add_argument("--workspace", required=True)
+    sr.add_argument("--run-id", required=True)
+    sr.add_argument("--report-json", required=True, help="Path to review report JSON or inline JSON")
+
+    rp = sub.add_parser("render-preview", help="Optional post-PPTX PNG preview renderer (SKIPPED_NO_RENDERER if unavailable)")
+    rp.add_argument("--workspace", required=True)
+    rp.add_argument("--pptx", required=True, help="Path to compiled .pptx inside workspace")
+    rp.add_argument("--output-dir", default=None)
+
     return parser
 
 
@@ -214,11 +227,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             allowed = [ws, eng_root]
             if args.stage == "pre":
                 contract = verify_contract_integrity(rdir)
+                state = load_run_state(rdir)
+                is_rt = state.get("authoritative_mode") == "pptx_roundtrip"
                 if args.target:
                     svgs = [resolve_contained_path(args.target, allowed)]
+                elif is_rt:
+                    rt_dir_raw = state.get("active_roundtrip_dir")
+                    if not rt_dir_raw:
+                        raise EngineError("PRE_GATE_FAILED", "Active roundtrip directory missing in run_state.json.")
+                    rt_dir = resolve_contained_path(rt_dir_raw, [rdir])
+                    svgs = sorted((rt_dir / "authoring-svg-flat").glob("slide_*.svg"), key=slide_svg_sort_key)
                 else:
-                    svgs = sorted((rdir / "pages").glob("*/slide.svg"))
-                res = lint_pre_svgs(svgs, contract)
+                    svgs = sorted((rdir / "pages").glob("*/slide.svg"), key=lambda p: slide_svg_sort_key(p.parent))
+                res = lint_pre_svgs(svgs, contract, run_vendor_checker=not is_rt, require_6zones=not is_rt)
                 if not res["ok"]:
                     raise EngineError("PRE_GATE_FAILED", "qa-lint --stage pre failed.", res)
             else:
@@ -250,6 +271,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 mode=args.mode,
                 source_pptx=args.source_pptx,
             )
+        elif args.command == "save-review-report":
+            ws = _resolve_workspace(args.workspace, host_ws)
+            rep_obj = _read_json_arg(args.report_json, [ws, eng_root])
+            res = save_review_report(ws, args.run_id, rep_obj)
+        elif args.command == "render-preview":
+            ws = _resolve_workspace(args.workspace, host_ws)
+            res = render_pptx_preview(args.pptx, ws, output_dir=args.output_dir)
         else:
             raise EngineError("UNKNOWN_COMMAND", f"Unknown command: {args.command}")
         print(json.dumps(res, ensure_ascii=False, indent=2, allow_nan=False))

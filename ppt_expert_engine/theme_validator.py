@@ -103,12 +103,57 @@ def normalize_theme_data(raw: dict[str, Any]) -> dict[str, Any]:
             "THEME_VALIDATION_FAILED",
             f"Invalid or missing 'theme_id': {theme_id!r}",
         )
+    raw_bc = raw.get("brand_compliance")
+    if raw_bc is None:
+        norm_bc = {
+            "color_status": "generic",
+            "source_reference": None,
+            "logo_policy": "none",
+            "rights_note": "",
+        }
+    elif not isinstance(raw_bc, dict):
+        raise EngineError("THEME_VALIDATION_FAILED", "brand_compliance must be a JSON object.")
+    else:
+        color_status = str(raw_bc.get("color_status", "generic")).strip()
+        if color_status not in {"generic", "approx", "verified"}:
+            raise EngineError(
+                "THEME_VALIDATION_FAILED",
+                f"Invalid brand_compliance.color_status: {color_status!r}",
+            )
+        logo_policy = str(raw_bc.get("logo_policy", "none")).strip()
+        if logo_policy not in {"none", "official_only", "user_provided"}:
+            raise EngineError(
+                "THEME_VALIDATION_FAILED",
+                f"Invalid brand_compliance.logo_policy: {logo_policy!r}",
+            )
+        src_ref_raw = raw_bc.get("source_reference")
+        if src_ref_raw is None:
+            src_ref = None
+        elif isinstance(src_ref_raw, str):
+            src_ref = src_ref_raw.strip() or None
+        else:
+            raise EngineError(
+                "THEME_VALIDATION_FAILED",
+                "brand_compliance.source_reference must be a string or null.",
+            )
+        if color_status == "verified" and not src_ref:
+            raise EngineError(
+                "THEME_VALIDATION_FAILED",
+                "brand_compliance.color_status='verified' requires a non-empty string source_reference.",
+            )
+        norm_bc = {
+            "color_status": color_status,
+            "source_reference": src_ref,
+            "logo_policy": logo_policy,
+            "rights_note": str(raw_bc.get("rights_note") or "").strip(),
+        }
     norm = {
         "theme_id": theme_id,
         "display_name": str(raw.get("display_name", "")).strip(),
         "color_slots": norm_slots,
         "budget_ratio": raw.get("budget_ratio", {}),
         "dual_encoding": raw.get("dual_encoding", {}),
+        "brand_compliance": norm_bc,
     }
     return norm
 
@@ -245,6 +290,7 @@ def list_themes() -> list[dict[str, Any]]:
                 "ibcs_pos": t["color_slots"]["ibcs_pos"],
                 "ibcs_neg": t["color_slots"]["ibcs_neg"],
                 "series": t["color_slots"]["series"],
+                "brand_compliance": t["brand_compliance"],
                 "theme_sha256": res["theme_sha256"],
             }
         )

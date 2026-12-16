@@ -192,3 +192,77 @@ test("7. Host workspace containment rejects caller workspaceRoot outside host ro
   assert.equal(res.ok, false);
   assert.equal(res.error_code, "INVALID_PATH");
 });
+
+test("8. ppt_expert_exec allows save-review-report and render-preview and rejects unknown commands", async () => {
+  assert.ok(plugin.ALLOWED_COMMANDS.includes("save-review-report"));
+  assert.ok(plugin.ALLOWED_COMMANDS.includes("render-preview"));
+
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "ppt-expert-v2-"));
+  try {
+    const registered = [];
+    plugin.apply(
+      { tools: { register: t => registered.push(t) } },
+      { workspaceRoot: tmpWs }
+    );
+    const tool = registered[0];
+
+    const initRes = await tool.execute({
+      command: "init-run",
+      args: ["--workspace", tmpWs, "--run-id", "plugin_v2_run"],
+      workspaceRoot: tmpWs,
+    });
+    assert.equal(initRes.ok, true, `init-run failed: ${JSON.stringify(initRes)}`);
+
+    const reportPayload = {
+      is_isolated: true,
+      findings: [
+        {
+          page_id: "p01",
+          category: "layout",
+          issue: "Header spacing slightly tight.",
+          decision: "accept",
+          reason: "Improves visual hierarchy.",
+        },
+      ],
+    };
+    const saveRepRes = await tool.execute({
+      command: "save-review-report",
+      args: [
+        "--workspace",
+        tmpWs,
+        "--run-id",
+        "plugin_v2_run",
+        "--report-json",
+        JSON.stringify(reportPayload),
+      ],
+      workspaceRoot: tmpWs,
+    });
+    assert.equal(saveRepRes.ok, true, `save-review-report failed: ${JSON.stringify(saveRepRes)}`);
+    assert.equal(saveRepRes.is_isolated, true);
+    assert.equal(saveRepRes.findings_count, 1);
+    assert.equal(saveRepRes.accepted_count, 1);
+
+    const samplePptx = path.join(tmpWs, "sample.pptx");
+    fs.copyFileSync(path.join(repoRoot, "templates", "corp-default", "clean_template.pptx"), samplePptx);
+    const previewRes = await tool.execute({
+      command: "render-preview",
+      args: ["--workspace", tmpWs, "--pptx", samplePptx],
+      workspaceRoot: tmpWs,
+    });
+    assert.equal(previewRes.ok, true, `render-preview failed: ${JSON.stringify(previewRes)}`);
+    assert.ok(
+      previewRes.status === "SKIPPED_NO_RENDERER" || previewRes.status === "RENDERED",
+      `Unexpected render-preview status: ${JSON.stringify(previewRes)}`
+    );
+
+    const unknownRes = await tool.execute({
+      command: "unknown-v2-cmd",
+      args: [],
+      workspaceRoot: tmpWs,
+    });
+    assert.equal(unknownRes.ok, false);
+    assert.equal(unknownRes.error_code, "INVALID_COMMAND");
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});

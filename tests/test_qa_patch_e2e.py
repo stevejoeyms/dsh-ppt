@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,11 +23,17 @@ for p in (PROJECT_ROOT, SCRIPTS_DIR):
         sys.path.insert(0, str(p))
 
 import archive_check  # noqa: E402
-from run_gate import SCENARIO_EVIDENCE_MAP  # noqa: E402
-from ppt_expert_engine.compiler import build_pptx, verify_compiled_native_objects  # noqa: E402
+from run_gate import REQUIRED_GATE_STEPS, SCENARIO_EVIDENCE_MAP, compute_tree_digest  # noqa: E402
+from ppt_expert_engine.compiler import (  # noqa: E402
+    build_pptx,
+    parse_roundtrip_receipt,
+    verify_compiled_native_objects,
+)
 from ppt_expert_engine.errors import EngineError  # noqa: E402
 from ppt_expert_engine.patcher import apply_review_patch, unpack_roundtrip  # noqa: E402
 from ppt_expert_engine.qa_lint import lint_post_pptx, lint_pre_svgs, run_qa_gate  # noqa: E402
+from ppt_expert_engine.render_preview import render_pptx_preview  # noqa: E402
+from ppt_expert_engine.security import resolve_contained_path, validate_pptx_archive  # noqa: E402
 from ppt_expert_engine.vendor import run_ppt_master_script  # noqa: E402
 from ppt_expert_engine.workflow import (  # noqa: E402
     compile_slide,
@@ -36,6 +43,8 @@ from ppt_expert_engine.workflow import (  # noqa: E402
     require_confirmed_plan,
     run_dir_for,
     save_plan,
+    save_review_report,
+    slide_svg_sort_key,
 )
 
 
@@ -730,7 +739,7 @@ class TestQaPatchE2E(unittest.TestCase):
                 "head": "abc1234",
                 "tree_digest": digest,
                 "status": "PASS",
-                "steps": [{"name": "python_unittest", "status": "PASS", "returncode": 0}],
+                "steps": [{"name": step, "status": "PASS", "returncode": 0} for step in REQUIRED_GATE_STEPS],
                 "scenarios": {sc: "PASS" for sc in SCENARIO_EVIDENCE_MAP},
                 "scenario_evidence": {
                     sc: {"status": "PASS", "test": tref} for sc, tref in SCENARIO_EVIDENCE_MAP.items()
@@ -738,7 +747,12 @@ class TestQaPatchE2E(unittest.TestCase):
             }
             rpt_path = ws / "report.json"
             rpt_path.write_text(json.dumps(valid_report), encoding="utf-8")
-            ok, errs = archive_check.verify_gate_report(rpt_path, expected_digest=digest, require_committed=True)
+            ok, errs = archive_check.verify_gate_report(
+                rpt_path,
+                expected_digest=digest,
+                require_committed=True,
+                expected_head="abc1234",
+            )
             self.assertTrue(ok, f"Expected valid gate report to pass: {errs}")
 
             bad_variants = [
@@ -1235,6 +1249,718 @@ class TestQaPatchE2E(unittest.TestCase):
             self.assertEqual(p02_meta_path.read_bytes(), prev_meta_bytes)
             self.assertEqual(state_path.read_bytes(), prev_state_bytes)
             self.assertEqual(bm_path.read_bytes(), prev_bm_bytes)
+
+    def test_11_blind_review_adoption_table_and_evidence_chain(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            init_run(ws, "run_v2_review")
+            rdir = run_dir_for(ws, "run_v2_review", create=False)
+            report_file = rdir / "review_report.json"
+
+            # 11a. save_review_report fails closed on malformed Adoption Table (zero write)
+            bad_reports = [
+                (
+                    "missing_decision",
+                    {
+                        "is_isolated": True,
+                        "findings": [{"page_id": "p01", "category": "layout", "issue": "Crowded", "reason": "Fix"}],
+                    },
+                ),
+                (
+                    "invalid_decision",
+                    {
+                        "is_isolated": True,
+                        "findings": [
+                            {
+                                "page_id": "p01",
+                                "category": "layout",
+                                "issue": "Crowded",
+                                "decision": "ignore",
+                                "reason": "Fix",
+                            }
+                        ],
+                    },
+                ),
+                (
+                    "string_is_isolated",
+                    {
+                        "is_isolated": "true",
+                        "findings": [
+                            {
+                                "page_id": "p01",
+                                "category": "layout",
+                                "issue": "Crowded",
+                                "decision": "accept",
+                                "reason": "Fix",
+                            }
+                        ],
+                    },
+                ),
+            ]
+            for label, payload in bad_reports:
+                with self.subTest(case=label):
+                    with self.assertRaises(EngineError) as ctx_rr:
+                        save_review_report(ws, "run_v2_review", payload)
+                    self.assertEqual(ctx_rr.exception.code, "INVALID_REVIEW_REPORT")
+                    self.assertFalse(report_file.exists(), f"{label} must not write review_report.json")
+
+            # Accepts 1 valid 'accept' finding (no minimum-3 gate) and persists is_isolated
+            valid_rr = {
+                "is_isolated": True,
+                "findings": [
+                    {
+                        "page_id": "p01",
+                        "category": "logic",
+                        "issue": "Takeaway should lead with Q4 YoY delta.",
+                        "decision": "accept",
+                        "reason": "Actionable evidence-backed refinement.",
+                    }
+                ],
+            }
+            rr_res = save_review_report(ws, "run_v2_review", valid_rr)
+            self.assertTrue(rr_res["ok"])
+            self.assertIs(rr_res["is_isolated"], True)
+            self.assertEqual(rr_res["findings_count"], 1)
+            self.assertEqual(rr_res["accepted_count"], 1)
+            self.assertEqual(rr_res["accepted_pages"], ["p01"])
+            self.assertTrue(report_file.is_file())
+            persisted_rr = json.loads(report_file.read_text(encoding="utf-8"))
+            self.assertIs(persisted_rr["is_isolated"], True)
+            self.assertEqual(persisted_rr["accepted_pages"], ["p01"])
+
+            # 11b. save_plan / confirm_plan quantitative evidence chain & matrix axis contract
+            base_ref = {
+                "fact_id": "rev_q4",
+                "value": 84.0,
+                "unit": "USD_M",
+                "period": "FY26-Q4",
+                "source_ref": "Finance ERP Ledger v3",
+            }
+            invalid_plans = [
+                (
+                    "quant_missing_evidence_refs",
+                    {
+                        "out_of_scope": ["Legacy data"],
+                        "slides": [{"slide_id": "p01", "seq": 1, "title": "Q4", "data_class": "quantitative"}],
+                    },
+                ),
+                (
+                    "quant_missing_source_ref",
+                    {
+                        "out_of_scope": ["Legacy data"],
+                        "slides": [
+                            {
+                                "slide_id": "p01",
+                                "seq": 1,
+                                "title": "Q4",
+                                "fact_ids": ["rev_q4"],
+                                "evidence_refs": [{k: v for k, v in base_ref.items() if k != "source_ref"}],
+                            }
+                        ],
+                    },
+                ),
+                (
+                    "quant_missing_period",
+                    {
+                        "out_of_scope": ["Legacy data"],
+                        "slides": [
+                            {
+                                "slide_id": "p01",
+                                "seq": 1,
+                                "title": "Q4",
+                                "fact_ids": ["rev_q4"],
+                                "evidence_refs": [{k: v for k, v in base_ref.items() if k != "period"}],
+                            }
+                        ],
+                    },
+                ),
+                (
+                    "quant_missing_unit",
+                    {
+                        "out_of_scope": ["Legacy data"],
+                        "slides": [
+                            {
+                                "slide_id": "p01",
+                                "seq": 1,
+                                "title": "Q4",
+                                "fact_ids": ["rev_q4"],
+                                "evidence_refs": [{k: v for k, v in base_ref.items() if k != "unit"}],
+                            }
+                        ],
+                    },
+                ),
+                (
+                    "quant_nan_value",
+                    {
+                        "out_of_scope": ["Legacy data"],
+                        "slides": [
+                            {
+                                "slide_id": "p01",
+                                "seq": 1,
+                                "title": "Q4",
+                                "data_class": "quantitative",
+                                "evidence_refs": [{**base_ref, "value": float("nan")}],
+                            }
+                        ],
+                    },
+                ),
+                (
+                    "cross_slide_numeric_conflict",
+                    {
+                        "out_of_scope": ["Legacy data"],
+                        "slides": [
+                            {
+                                "slide_id": "p01",
+                                "seq": 1,
+                                "title": "Summary",
+                                "fact_ids": ["rev_q4"],
+                                "evidence_refs": [base_ref],
+                            },
+                            {
+                                "slide_id": "p02",
+                                "seq": 2,
+                                "title": "Detail",
+                                "fact_ids": ["rev_q4"],
+                                "evidence_refs": [{**base_ref, "value": 91.5}],
+                            },
+                        ],
+                    },
+                ),
+                (
+                    "cross_slide_unit_conflict",
+                    {
+                        "out_of_scope": ["Legacy data"],
+                        "slides": [
+                            {
+                                "slide_id": "p01",
+                                "seq": 1,
+                                "title": "Summary",
+                                "fact_ids": ["rev_q4"],
+                                "evidence_refs": [base_ref],
+                            },
+                            {
+                                "slide_id": "p02",
+                                "seq": 2,
+                                "title": "Detail",
+                                "fact_ids": ["rev_q4"],
+                                "evidence_refs": [{**base_ref, "unit": "EUR_M"}],
+                            },
+                        ],
+                    },
+                ),
+                (
+                    "matrix_missing_axes",
+                    {
+                        "out_of_scope": ["Legacy data"],
+                        "slides": [
+                            {
+                                "slide_id": "p01",
+                                "seq": 1,
+                                "title": "Options",
+                                "pattern_id": "P04_option_matrix",
+                                "row_axis": "Vendor",
+                                "column_axis": "Evaluation Criteria",
+                            }
+                        ],
+                    },
+                ),
+            ]
+            for label, bad_plan in invalid_plans:
+                with self.subTest(case=label):
+                    with self.assertRaises(EngineError) as ctx_plan:
+                        save_plan(ws, "run_v2_review", bad_plan)
+                    self.assertEqual(ctx_plan.exception.code, "INVALID_PLAN")
+
+            # Also confirm_plan rejects tampered confirmed quantitative / matrix plan on disk
+            consistent_plan = {
+                "title": "Consistent Quant + Matrix Plan",
+                "out_of_scope": ["Raw transaction dumps"],
+                "slides": [
+                    {
+                        "slide_id": "p01",
+                        "seq": 1,
+                        "title": "Q4 Revenue Reached 84M USD",
+                        "data_class": "quantitative",
+                        "fact_ids": ["rev_q4"],
+                        "evidence_refs": [base_ref],
+                    },
+                    {
+                        "slide_id": "p02",
+                        "seq": 2,
+                        "title": "Option B Dominates TCO & Delivery",
+                        "pattern_id": "P04_option_matrix",
+                        "row_axis": "Strategic Option",
+                        "column_axis": "Decision Dimension",
+                        "claim_served": "Option B lowers 3-year TCO while meeting Q4 SLA.",
+                        "row_granularity": "One mutually exclusive option per row",
+                        "fact_ids": ["rev_q4"],
+                        "evidence_refs": [base_ref],
+                    },
+                ],
+            }
+            saved = save_plan(ws, "run_v2_review", consistent_plan)
+            self.assertTrue(saved["ok"])
+            self.assertEqual(saved["slide_count"], 2)
+            confirmed = confirm_plan(ws, "run_v2_review")
+            self.assertTrue(confirmed["ok"])
+            self.assertEqual(confirmed["slide_count"], 2)
+
+            # Tampering storyline_plan.json to remove axis field fails confirm_plan with INVALID_PLAN
+            plan_path = rdir / "storyline_plan.json"
+            tampered_doc = json.loads(plan_path.read_text(encoding="utf-8"))
+            del tampered_doc["slides"][1]["row_granularity"]
+            plan_path.write_text(json.dumps(tampered_doc), encoding="utf-8")
+            with self.assertRaises(EngineError) as ctx_tamper_confirm:
+                confirm_plan(ws, "run_v2_review")
+            self.assertEqual(ctx_tamper_confirm.exception.code, "INVALID_PLAN")
+
+    def test_12_roundtrip_receipt_atomic_qa_sorting_and_render_preview(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+
+            # 12a. slide_svg_sort_key numeric sorting
+            unsorted_names = [Path("slide_10.svg"), Path("slide_100.svg"), Path("slide_11.svg")]
+            sorted_names = [p.name for p in sorted(unsorted_names, key=slide_svg_sort_key)]
+            self.assertEqual(sorted_names, ["slide_10.svg", "slide_11.svg", "slide_100.svg"])
+
+            # 12b. roundtrip_patch commits atomically with qa_passed=True, qa_report matching export_sha256,
+            # roundtrip_receipt recorded, and CLI qa-lint --stage pre passes in pptx_roundtrip mode
+            rdir, _, _ = self._setup_two_slide_run(ws, "run_v2_rt", confirm=True)
+            built = build_pptx(ws, "run_v2_rt")
+            src_pptx = Path(built["output_pptx"])
+            unpacked = unpack_roundtrip(ws, "run_v2_rt", source_pptx=src_pptx)
+            rt_s2 = Path(unpacked["slides"][1]).read_text(encoding="utf-8")
+            patch_svg = ws / "rt_v2_patch.svg"
+            patch_svg.write_text(rt_s2.replace("Slide Two: Detail", "Slide Two: V2"), encoding="utf-8")
+
+            res_rt = apply_review_patch(
+                ws,
+                "run_v2_rt",
+                [{"slide_number": 2, "svg_path": str(patch_svg)}],
+                caller_op_id="op-rt-idemp",
+                mode="roundtrip_patch",
+                source_pptx=src_pptx,
+            )
+            self.assertTrue(res_rt["ok"])
+            self.assertEqual(res_rt["rework_round"], 1)
+            self.assertIn("roundtrip_receipt", res_rt)
+
+            state_after = load_run_state(rdir)
+            self.assertTrue(state_after["qa_passed"])
+            self.assertEqual(state_after["authoritative_mode"], "pptx_roundtrip")
+            qa_report = json.loads((rdir / "qa_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(qa_report["status"], "PASS")
+            self.assertEqual(qa_report["export_sha256"], res_rt["export_sha256"])
+            bm_doc = json.loads((rdir / "build_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(bm_doc["roundtrip_receipt"], res_rt["roundtrip_receipt"])
+
+            # qa-lint --stage pre CLI in pptx_roundtrip mode scans active_roundtrip_dir/authoring-svg-flat without 6 zones
+            p_cli_pre = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "ppt_expert_engine.cli",
+                    "--host-workspace",
+                    str(ws),
+                    "qa-lint",
+                    "--stage",
+                    "pre",
+                    "--workspace",
+                    str(ws),
+                    "--run-id",
+                    "run_v2_rt",
+                ],
+                cwd=PROJECT_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_cli_pre.returncode, 0, msg=f"qa-lint pre failed: {p_cli_pre.stdout}\n{p_cli_pre.stderr}")
+            cli_pre_json = json.loads(p_cli_pre.stdout)
+            self.assertTrue(cli_pre_json["ok"])
+            self.assertEqual(cli_pre_json["stage"], "pre")
+
+            # 12c. Same caller_op_id with identical file contents succeeds; different file contents raises IDEMPOTENCY_CONFLICT
+            res_rt_retry = apply_review_patch(
+                ws,
+                "run_v2_rt",
+                [{"slide_number": 2, "svg_path": str(patch_svg)}],
+                caller_op_id="op-rt-idemp",
+                mode="roundtrip_patch",
+                source_pptx=src_pptx,
+            )
+            self.assertEqual(res_rt_retry, res_rt)
+
+            patch_svg.write_text(rt_s2.replace("Slide Two: Detail", "Slide Two: Mutated Same Path"), encoding="utf-8")
+            with self.assertRaises(EngineError) as ctx_idemp_diff:
+                apply_review_patch(
+                    ws,
+                    "run_v2_rt",
+                    [{"slide_number": 2, "svg_path": str(patch_svg)}],
+                    caller_op_id="op-rt-idemp",
+                    mode="roundtrip_patch",
+                    source_pptx=src_pptx,
+                )
+            self.assertEqual(ctx_idemp_diff.exception.code, "IDEMPOTENCY_CONFLICT")
+
+            # 12d. parse_roundtrip_receipt rejects unexpected rebuild on untargeted slide,
+            # and rollback on receipt/QA failure leaves active export, build_manifest, qa_report, and run_state unchanged
+            fake_proj = ws / "fake_rt_proj"
+            (fake_proj / "validation").mkdir(parents=True)
+            (fake_proj / "validation" / "deck.report.json").write_text(
+                json.dumps(
+                    {
+                        "source": {
+                            "authoring_roundtrip": {
+                                "export_summary": {"passthrough": 1, "cloned_passthrough": 0, "patched": 0, "rebuilt": 1, "output_pages": 2},
+                                "source_slide_passthrough": {
+                                    "slides": [
+                                        {"slide_number": 1, "outcome": "rebuilt"},
+                                        {"slide_number": 2, "outcome": "passthrough"},
+                                    ]
+                                },
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(EngineError) as ctx_unexp_rt:
+                parse_roundtrip_receipt(fake_proj, "deck", expected_slide_count=2, target_slide_numbers={2})
+            self.assertEqual(ctx_unexp_rt.exception.code, "ROUNDTRIP_UNEXPECTED_REBUILD")
+
+            # Also verify real upstream integer-list schema (`slides: [2]`, `rebuilt: 1`) catches untargeted slide 1 rebuild
+            (fake_proj / "validation" / "deck_int.report.json").write_text(
+                json.dumps(
+                    {
+                        "source": {
+                            "authoring_roundtrip": {
+                                "export_summary": {"passthrough": 1, "cloned_passthrough": 0, "patched": 0, "rebuilt": 1, "output_pages": 2},
+                                "source_slide_passthrough": {"slides": [2]},
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(EngineError) as ctx_unexp_int:
+                parse_roundtrip_receipt(fake_proj, "deck_int", expected_slide_count=2, target_slide_numbers={2})
+            self.assertEqual(ctx_unexp_int.exception.code, "ROUNDTRIP_UNEXPECTED_REBUILD")
+
+            active_export = Path(res_rt["output_pptx"])
+            bm_path = rdir / "build_manifest.json"
+            qa_path = rdir / "qa_report.json"
+            state_path = rdir / "run_state.json"
+
+            snap_export = active_export.read_bytes()
+            snap_bm = bm_path.read_bytes()
+            snap_qa = qa_path.read_bytes()
+            snap_state = state_path.read_bytes()
+
+            unpacked2 = unpack_roundtrip(ws, "run_v2_rt", source_pptx=active_export)
+            patch_r2_svg = ws / "rt_v2_patch_r2.svg"
+            patch_r2_svg.write_text(
+                Path(unpacked2["slides"][1]).read_text(encoding="utf-8").replace("Slide Two: V2", "Slide Two: R2"),
+                encoding="utf-8",
+            )
+
+            with mock.patch(
+                "ppt_expert_engine.patcher.parse_roundtrip_receipt",
+                side_effect=EngineError("ROUNDTRIP_UNEXPECTED_REBUILD", "Untargeted slide 1 rebuilt"),
+            ):
+                with self.assertRaises(EngineError) as ctx_rt_rb1:
+                    apply_review_patch(
+                        ws,
+                        "run_v2_rt",
+                        [{"slide_number": 2, "svg_path": str(patch_r2_svg)}],
+                        mode="roundtrip_patch",
+                        source_pptx=active_export,
+                    )
+                self.assertEqual(ctx_rt_rb1.exception.code, "ROUNDTRIP_UNEXPECTED_REBUILD")
+
+            self.assertEqual(active_export.read_bytes(), snap_export)
+            self.assertEqual(bm_path.read_bytes(), snap_bm)
+            self.assertEqual(qa_path.read_bytes(), snap_qa)
+            self.assertEqual(state_path.read_bytes(), snap_state)
+            self.assertFalse((rdir / "exports" / "run_v2_rt_patched_r2.pptx").exists())
+
+            with mock.patch(
+                "ppt_expert_engine.patcher.run_qa_gate",
+                side_effect=EngineError("QA_GATE_BLOCKED", "Simulated candidate QA failure"),
+            ):
+                with self.assertRaises(EngineError) as ctx_rt_rb2:
+                    apply_review_patch(
+                        ws,
+                        "run_v2_rt",
+                        [{"slide_number": 2, "svg_path": str(patch_r2_svg)}],
+                        mode="roundtrip_patch",
+                        source_pptx=active_export,
+                    )
+                self.assertEqual(ctx_rt_rb2.exception.code, "QA_GATE_BLOCKED")
+
+            self.assertEqual(active_export.read_bytes(), snap_export)
+            self.assertEqual(bm_path.read_bytes(), snap_bm)
+            self.assertEqual(qa_path.read_bytes(), snap_qa)
+            self.assertEqual(state_path.read_bytes(), snap_state)
+            self.assertEqual(load_run_state(rdir)["rework_round"], 1)
+            self.assertTrue(load_run_state(rdir)["qa_passed"])
+            self.assertFalse((rdir / "exports" / "run_v2_rt_patched_r2.pptx").exists())
+
+            # 12e. lint_pre_svgs: NaN bounds -> INVALID_ZONE_BOUNDS, 18pt tspan overflow -> TEXT_HEADROOM_OVERFLOW, missing zone -> ZONE_6_MISSING
+            contract = json.loads((rdir / "design_contract.json").read_text(encoding="utf-8"))
+            pre_edge_svg = ws / "pre_edge_v2.svg"
+            pre_edge_svg.write_text(
+                """<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080"
+     font-family="Arial, Microsoft YaHei, sans-serif">
+  <rect id="bg_canvas" x="0" y="0" width="1920" height="1080" fill="#FFFFFF" />
+  <g id="zone_nav_bar" data-pptx-bounds="80,NaN,1200,28">
+    <text x="80" y="48" font-size="14" fill="#4A5568">SECTION 01</text>
+  </g>
+  <g id="zone_title_band" data-pptx-bounds="80,64,1520,76">
+    <text x="80" y="102" font-size="30" font-weight="bold" fill="#1A202C">Valid Title</text>
+  </g>
+  <g id="zone_subtitle_scope" data-pptx-bounds="80,146,1760,34">
+    <text x="80" y="168" font-size="16" fill="#4A5568">Scope: Edge Check</text>
+  </g>
+  <g id="zone_canvas_body" data-pptx-bounds="80,196,1760,804">
+    <g id="narrow_card" data-pptx-bounds="80,220,150,80">
+      <rect x="80" y="220" width="150" height="80" fill="#FFFFFF" />
+      <text x="85" y="260" font-size="18pt" fill="#1A202C"><tspan x="85">Overflowing 18pt tspan text</tspan></text>
+    </g>
+  </g>
+  <g id="zone_footer_source" data-pptx-bounds="80,1018,1760,38">
+    <text x="80" y="1040" font-size="13" fill="#4A5568">Source: Edge Suite</text>
+  </g>
+</svg>
+""",
+                encoding="utf-8",
+            )
+            edge_res = lint_pre_svgs([pre_edge_svg], contract, run_vendor_checker=False)
+            self.assertFalse(edge_res["ok"])
+            edge_rules = {f["rule_id"] for f in edge_res["findings"]}
+            self.assertIn("INVALID_ZONE_BOUNDS", edge_rules)
+            self.assertIn("TEXT_HEADROOM_OVERFLOW", edge_rules)
+            self.assertIn("ZONE_6_MISSING", edge_rules)
+
+            # Same-line consecutive <tspan> accumulation overflow test (100px box, two short tspans totaling > 100px)
+            multi_tspan_svg = ws / "multi_tspan_v2.svg"
+            multi_tspan_svg.write_text(
+                """<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080"
+     font-family="Arial, Microsoft YaHei, sans-serif">
+  <g id="zone_nav_bar" data-pptx-bounds="80,28,1200,28"/>
+  <g id="zone_status_badge" data-pptx-bounds="1620,28,220,30"/>
+  <g id="zone_title_band" data-pptx-bounds="80,64,1520,76"/>
+  <g id="zone_subtitle_scope" data-pptx-bounds="80,146,1760,34"/>
+  <g id="zone_canvas_body" data-pptx-bounds="80,196,1760,804">
+    <g id="narrow_multi_tspan" data-pptx-bounds="80,220,100,80">
+      <rect x="80" y="220" width="100" height="80" fill="#FFFFFF"/>
+      <text x="85" y="260" font-size="18pt" fill="#1A202C"><tspan>一二三</tspan><tspan>四五六</tspan></text>
+    </g>
+  </g>
+  <g id="zone_footer_source" data-pptx-bounds="80,1018,1760,38"/>
+</svg>
+""",
+                encoding="utf-8",
+            )
+            mt_res = lint_pre_svgs([multi_tspan_svg], contract, run_vendor_checker=False)
+            self.assertIn("TEXT_HEADROOM_OVERFLOW", {f["rule_id"] for f in mt_res["findings"]})
+
+            # Adjacent <tspan> without artificial space fits 83px box (80.28px <= 83px < 85.66px), and white second <tspan> fails contrast
+            multi_tspan_ok_and_contrast_svg = ws / "multi_tspan_contrast_v2.svg"
+            multi_tspan_ok_and_contrast_svg.write_text(
+                """<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080"
+     font-family="Arial, Microsoft YaHei, sans-serif">
+  <g id="zone_nav_bar" data-pptx-bounds="80,28,1200,28"/>
+  <g id="zone_status_badge" data-pptx-bounds="1620,28,220,30"/>
+  <g id="zone_title_band" data-pptx-bounds="80,64,1520,76"/>
+  <g id="zone_subtitle_scope" data-pptx-bounds="80,146,1760,34"/>
+  <g id="zone_canvas_body" data-pptx-bounds="80,196,1760,804">
+    <g id="fit_multi_tspan" data-pptx-bounds="80,220,83,80">
+      <rect x="80" y="220" width="83" height="80" fill="#FFFFFF"/>
+      <text x="80" y="260" font-size="16" fill="#1A202C"><tspan>ABCD</tspan><tspan fill="#FFFFFF">EFGH</tspan></text>
+    </g>
+  </g>
+  <g id="zone_footer_source" data-pptx-bounds="80,1018,1760,38"/>
+</svg>
+""",
+                encoding="utf-8",
+            )
+            mt2_res = lint_pre_svgs([multi_tspan_ok_and_contrast_svg], contract, run_vendor_checker=False)
+            mt2_rules = {f["rule_id"] for f in mt2_res["findings"]}
+            self.assertNotIn("TEXT_HEADROOM_OVERFLOW", mt2_rules)
+            self.assertIn("WCAG_CONTRAST_FAIL", mt2_rules)
+
+            # Verify unpack_roundtrip returns 100+ slides in numeric order
+            def _fake_unpack_100(script_name: str, args_list: list[str], **kwargs: Any) -> Any:
+                out_idx = args_list.index("-o") + 1
+                out_dir = Path(args_list[out_idx]) / "authoring-svg-flat"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                for n in (1, 10, 11, 100):
+                    (out_dir / f"slide_{n:02d}.svg").write_text("<svg/>", encoding="utf-8")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch("ppt_expert_engine.patcher.run_ppt_master_script", side_effect=_fake_unpack_100):
+                u100 = unpack_roundtrip(ws, "run_v2_rt", source_pptx=active_export)
+            self.assertEqual([Path(p).name for p in u100["slides"]], ["slide_01.svg", "slide_10.svg", "slide_11.svg", "slide_100.svg"])
+
+            # 12f. render_pptx_preview returns SKIPPED_NO_RENDERER when soffice is absent, and rejects .pptm / traversal
+            with mock.patch("shutil.which", return_value=None):
+                preview_res = render_pptx_preview(active_export, ws)
+            self.assertTrue(preview_res["ok"])
+            self.assertEqual(preview_res["status"], "SKIPPED_NO_RENDERER")
+            self.assertFalse(preview_res["visual_verified"])
+            self.assertEqual(preview_res["export_sha256"], _sha256_file(active_export))
+
+            pptm_path = ws / "bad_preview.pptm"
+            pptm_path.write_bytes(active_export.read_bytes())
+            with self.assertRaises(EngineError) as ctx_pptm:
+                render_pptx_preview(pptm_path, ws)
+            self.assertEqual(ctx_pptm.exception.code, "UNSUPPORTED_MACRO_FORMAT")
+
+            with self.assertRaises(EngineError) as ctx_trav:
+                render_pptx_preview("../escape.pptx", ws)
+            self.assertEqual(ctx_trav.exception.code, "INVALID_PATH")
+
+    def test_13_archive_check_payload_ascii_skill_parity_and_step_rejections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            tmp_repo = ws / "repo_copy"
+            (tmp_repo / ".dsh" / "skills" / "ppt-expert").mkdir(parents=True)
+            (tmp_repo / "plugins" / "ppt-expert" / "skills" / "ppt-expert").mkdir(parents=True)
+            shutil.copy2(
+                PROJECT_ROOT / ".dsh" / "skills" / "ppt-expert" / "SKILL.md",
+                tmp_repo / ".dsh" / "skills" / "ppt-expert" / "SKILL.md",
+            )
+            shutil.copy2(
+                PROJECT_ROOT / "plugins" / "ppt-expert" / "skills" / "ppt-expert" / "SKILL.md",
+                tmp_repo / "plugins" / "ppt-expert" / "skills" / "ppt-expert" / "SKILL.md",
+            )
+            shutil.copytree(PROJECT_ROOT / "templates" / "corp-default", tmp_repo / "templates" / "corp-default")
+            (tmp_repo / "third_party" / "ppt-master" / "skills" / "ppt-master").mkdir(parents=True)
+            (tmp_repo / "third_party" / "ppt-master" / "skills" / "ppt-master" / "SKILL.md").write_text(
+                "ppt-master stub\n", encoding="utf-8"
+            )
+            (tmp_repo / "ppt_expert_engine").mkdir(parents=True)
+            (tmp_repo / "ppt_expert_engine" / "__init__.py").write_text("", encoding="utf-8")
+
+            digest = compute_tree_digest(tmp_repo)
+            base_report = {
+                "schema": "openspec-gate-report-v1",
+                "run_id": "gate-v2-test",
+                "head": "abc1234",
+                "tree_digest": digest,
+                "status": "PASS",
+                "steps": [{"name": step, "status": "PASS", "returncode": 0} for step in REQUIRED_GATE_STEPS],
+                "scenarios": {sc: "PASS" for sc in SCENARIO_EVIDENCE_MAP},
+                "scenario_evidence": {
+                    sc: {"status": "PASS", "test": tref} for sc, tref in SCENARIO_EVIDENCE_MAP.items()
+                },
+            }
+            rpt_path = ws / "report.json"
+            rpt_path.write_text(json.dumps(base_report), encoding="utf-8")
+
+            ok, errs = archive_check.verify_gate_report(
+                rpt_path,
+                expected_digest=digest,
+                require_committed=True,
+                expected_head="abc1234",
+                repo_root=tmp_repo,
+            )
+            self.assertTrue(ok, f"Baseline tmp_repo report should pass: {errs}")
+
+            # 13a. Missing required gate step (only python_unittest) rejected
+            missing_step_rpt = ws / "missing_step.json"
+            missing_step_rpt.write_text(
+                json.dumps({**base_report, "steps": [{"name": "python_unittest", "status": "PASS", "returncode": 0}]}),
+                encoding="utf-8",
+            )
+            ok_ms, errs_ms = archive_check.verify_gate_report(
+                missing_step_rpt,
+                expected_digest=digest,
+                require_committed=True,
+                expected_head="abc1234",
+                repo_root=tmp_repo,
+            )
+            self.assertFalse(ok_ms)
+            self.assertTrue(any("missing required passing steps" in e for e in errs_ms), errs_ms)
+
+            # 13b. head != expected_head rejected when require_committed=True
+            bad_head_rpt = ws / "bad_head.json"
+            bad_head_rpt.write_text(json.dumps({**base_report, "head": "fff9999"}), encoding="utf-8")
+            ok_hd, errs_hd = archive_check.verify_gate_report(
+                bad_head_rpt,
+                expected_digest=digest,
+                require_committed=True,
+                expected_head="abc1234",
+                repo_root=tmp_repo,
+            )
+            self.assertFalse(ok_hd)
+            self.assertTrue(any("head mismatch" in e for e in errs_hd), errs_hd)
+
+            # 13c. compute_tree_digest ignores __pycache__, changes when templates/** or third_party/ppt-master/** changes
+            pycache_dir = tmp_repo / "ppt_expert_engine" / "__pycache__"
+            pycache_dir.mkdir(exist_ok=True)
+            (pycache_dir / "junk.cpython-312.pyc").write_bytes(b"\x00\x01\x02")
+            self.assertEqual(compute_tree_digest(tmp_repo), digest)
+
+            tpl_probe = tmp_repo / "templates" / "corp-default" / "extra.txt"
+            tpl_probe.write_text("changed\n", encoding="utf-8")
+            digest_after_tpl = compute_tree_digest(tmp_repo)
+            self.assertNotEqual(digest_after_tpl, digest)
+            tpl_probe.unlink()
+            self.assertEqual(compute_tree_digest(tmp_repo), digest)
+
+            vendor_probe = tmp_repo / "third_party" / "ppt-master" / "skills" / "ppt-master" / "SKILL.md"
+            vendor_probe.write_text("ppt-master modified\n", encoding="utf-8")
+            self.assertNotEqual(compute_tree_digest(tmp_repo), digest)
+            vendor_probe.write_text("ppt-master stub\n", encoding="utf-8")
+            self.assertEqual(compute_tree_digest(tmp_repo), digest)
+
+            # 13d. Non-ASCII file under templates/ rejected by verify_gate_report
+            non_ascii_tpl = tmp_repo / "templates" / "中文模板.txt"
+            non_ascii_tpl.write_text("bad payload path\n", encoding="utf-8")
+            digest_with_na = compute_tree_digest(tmp_repo)
+            rpt_na = ws / "report_na.json"
+            rpt_na.write_text(json.dumps({**base_report, "tree_digest": digest_with_na}), encoding="utf-8")
+            ok_na, errs_na = archive_check.verify_gate_report(
+                rpt_na,
+                expected_digest=digest_with_na,
+                require_committed=True,
+                expected_head="abc1234",
+                repo_root=tmp_repo,
+            )
+            self.assertFalse(ok_na)
+            self.assertTrue(any("non-ASCII" in e for e in errs_na), errs_na)
+            non_ascii_tpl.unlink()
+
+            # 13e. SKILL.md mismatch rejected by verify_gate_report
+            plugin_skill = tmp_repo / "plugins" / "ppt-expert" / "skills" / "ppt-expert" / "SKILL.md"
+            plugin_skill.write_text(plugin_skill.read_text(encoding="utf-8") + "\n# drift\n", encoding="utf-8")
+            ok_sk, errs_sk = archive_check.verify_gate_report(
+                rpt_path,
+                expected_digest=digest,
+                require_committed=True,
+                expected_head="abc1234",
+                repo_root=tmp_repo,
+            )
+            self.assertFalse(ok_sk)
+            self.assertTrue(any("SKILL.md mismatch" in e for e in errs_sk), errs_sk)
+
+            # 13f. Chinese user workspace / input PPTX path is NOT rejected by run_dir_for / resolve_contained_path
+            cn_ws = ws / "中文工作区" / "客户汇报"
+            cn_ws.mkdir(parents=True)
+            cn_pptx = cn_ws / "季度总结.pptx"
+            cn_pptx.write_bytes(Path(built_src := (PROJECT_ROOT / "templates" / "corp-default" / "clean_template.pptx")).read_bytes())
+            self.assertTrue(built_src.is_file())
+            cn_rdir = run_dir_for(cn_ws, "run_cn_ok")
+            self.assertTrue(cn_rdir.parent.is_dir())
+            resolved_cn = resolve_contained_path(cn_pptx, [cn_ws])
+            self.assertEqual(resolved_cn.name, "季度总结.pptx")
+            validate_pptx_archive(resolved_cn)
+            init_cn = init_run(cn_ws, "run_cn_ok")
+            self.assertTrue(init_cn["ok"])
 
 
 if __name__ == "__main__":

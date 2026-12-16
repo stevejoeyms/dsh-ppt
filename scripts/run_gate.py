@@ -12,7 +12,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-REQUIRED_SCENARIOS = [f"AC-{i:02d}" for i in range(1, 16)]
+REQUIRED_SCENARIOS = [f"AC-{i:02d}" for i in range(1, 21)]
+REQUIRED_GATE_STEPS = (
+    "vendor_attribution_guard",
+    "python_unittest",
+    "node_plugin_contract",
+    "openspec_validate",
+)
 
 SCENARIO_EVIDENCE_MAP = {
     "AC-01": "tests/test_presets_themes_distill.py::TestPresetsThemesDistill::test_01_l1_override_and_bounds_rejection_plus_l2_hash_split",
@@ -30,39 +36,76 @@ SCENARIO_EVIDENCE_MAP = {
     "AC-13": "tests/test_qa_patch_e2e.py::TestQaPatchE2E::test_05_dual_lane_rework_and_cap_exceeded",
     "AC-14": "tests/test_plugin_contract.mjs::3. Unrelated CWD with rogue ppt_expert_engine.py still resolves engineRoot via PYTHONSAFEPATH=1",
     "AC-15": "tests/test_qa_patch_e2e.py::TestQaPatchE2E::test_06_archive_check_and_dual_track_e2e_pptx",
+    "AC-16": "tests/test_qa_patch_e2e.py::TestQaPatchE2E::test_11_blind_review_adoption_table_and_evidence_chain",
+    "AC-17": "tests/test_presets_themes_distill.py::TestPresetsThemesDistill::test_10_brand_compliance_metadata_and_hash_isolation",
+    "AC-18": "tests/test_qa_patch_e2e.py::TestQaPatchE2E::test_11_blind_review_adoption_table_and_evidence_chain",
+    "AC-19": "tests/test_qa_patch_e2e.py::TestQaPatchE2E::test_12_roundtrip_receipt_atomic_qa_sorting_and_render_preview",
+    "AC-20": "tests/test_qa_patch_e2e.py::TestQaPatchE2E::test_13_archive_check_payload_ascii_skill_parity_and_step_rejections",
 }
 
 
-def compute_tree_digest() -> str:
+def compute_tree_digest(root: Path | None = None) -> str:
+    base_root = root or ROOT
     h = hashlib.sha256()
     targets = [
-        ROOT / "ppt_expert_engine",
-        ROOT / "presets",
-        ROOT / "themes",
-        ROOT / "plugins",
-        ROOT / "tests",
-        ROOT / "scripts",
-        ROOT / "openspec" / "specs",
-        ROOT / ".dsh" / "skills" / "ppt-expert",
+        base_root / "ppt_expert_engine",
+        base_root / "presets",
+        base_root / "themes",
+        base_root / "plugins",
+        base_root / "tests",
+        base_root / "scripts",
+        base_root / "openspec" / "specs",
+        base_root / ".dsh" / "skills" / "ppt-expert",
+        base_root / "templates",
+        base_root / "third_party" / "ppt-master",
     ]
     files: list[Path] = []
     for base in targets:
         if base.is_dir():
-            files.extend(p for p in base.rglob("*") if p.is_file() and "__pycache__" not in p.parts)
+            files.extend(
+                p
+                for p in base.rglob("*")
+                if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"
+            )
     for single in (
-        ROOT / "templates" / "template_registry.yaml",
-        ROOT / "pyproject.toml",
-        ROOT / "requirements.txt",
+        base_root / "pyproject.toml",
+        base_root / "requirements.txt",
     ):
         if single.is_file():
             files.append(single)
-    for p in sorted(set(files), key=lambda x: str(x.relative_to(ROOT))):
-        rel = str(p.relative_to(ROOT)).replace("\\", "/")
+    for p in sorted(set(files), key=lambda x: str(x.relative_to(base_root))):
+        rel = str(p.relative_to(base_root)).replace("\\", "/")
         h.update(rel.encode("utf-8"))
         h.update(b"\0")
         h.update(p.read_bytes())
         h.update(b"\0")
     return h.hexdigest()
+
+
+def check_release_payload_ascii(root: Path | None = None) -> list[str]:
+    """Return any non-ASCII relative paths under own release payload directories."""
+    base_root = root or ROOT
+    non_ascii: list[str] = []
+    for rel_dir in ("templates", "themes", "presets", "plugins", ".dsh"):
+        d = base_root / rel_dir
+        if not d.is_dir():
+            continue
+        for p in sorted(d.rglob("*")):
+            if "__pycache__" in p.parts or p.suffix == ".pyc":
+                continue
+            rel = str(p.relative_to(base_root)).replace("\\", "/")
+            if not rel.isascii():
+                non_ascii.append(rel)
+    return non_ascii
+
+
+def check_skill_parity(root: Path | None = None) -> bool:
+    base_root = root or ROOT
+    s1 = base_root / ".dsh" / "skills" / "ppt-expert" / "SKILL.md"
+    s2 = base_root / "plugins" / "ppt-expert" / "skills" / "ppt-expert" / "SKILL.md"
+    if not s1.is_file() or not s2.is_file():
+        return False
+    return s1.read_bytes() == s2.read_bytes()
 
 
 def _git_head() -> str:

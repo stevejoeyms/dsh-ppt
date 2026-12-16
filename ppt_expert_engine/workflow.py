@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import threading
@@ -110,7 +111,13 @@ def canonical_plan_sha256(plan_doc: dict[str, Any]) -> str:
     return canonical_sha256(body)
 
 
-def validate_plan_schema(plan_data: Any) -> list[dict[str, Any]]:
+def slide_svg_sort_key(path: Path) -> tuple[int, str]:
+    """Numeric sort key for slide_10.svg / slide_100.svg etc."""
+    m = re.search(r"(\d+)", path.stem)
+    return (int(m.group(1)) if m else 10**9, path.name)
+
+
+def validate_storyline_plan(plan_data: Any) -> list[dict[str, Any]]:
     if not isinstance(plan_data, dict):
         raise EngineError("INVALID_PLAN", "Plan must be a JSON object.")
     oos = plan_data.get("out_of_scope")
@@ -120,6 +127,7 @@ def validate_plan_schema(plan_data: Any) -> list[dict[str, Any]]:
     if not isinstance(slides, list) or len(slides) == 0:
         raise EngineError("INVALID_PLAN", "storyline_plan must include at least one slide.")
     seen_ids: set[str] = set()
+    seen_facts: dict[str, tuple[float, str, str]] = {}
     for idx, sl in enumerate(slides):
         if not isinstance(sl, dict) or not sl.get("slide_id") or not sl.get("title"):
             raise EngineError("INVALID_PLAN", f"Slide entry #{idx} requires slide_id and title.")
@@ -131,7 +139,82 @@ def validate_plan_schema(plan_data: Any) -> list[dict[str, Any]]:
             seq = sl["seq"]
             if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
                 raise EngineError("INVALID_PLAN", f"Slide '{sid}' seq must be a positive integer.")
+
+        # Quantitative evidence chain validation (when slide declares quantitative metadata)
+        is_quant = any(k in sl for k in ("data_class", "fact_ids", "evidence_refs"))
+        if is_quant:
+            ev_refs = sl.get("evidence_refs")
+            if not isinstance(ev_refs, list) or len(ev_refs) == 0:
+                raise EngineError(
+                    "INVALID_PLAN",
+                    f"Quantitative slide '{sid}' requires non-empty evidence_refs.",
+                )
+            ref_fact_ids: set[str] = set()
+            for ridx, ref in enumerate(ev_refs):
+                if not isinstance(ref, dict):
+                    raise EngineError("INVALID_PLAN", f"Slide '{sid}' evidence_refs[{ridx}] must be an object.")
+                for req_f in ("fact_id", "source_ref", "period", "unit"):
+                    if not isinstance(ref.get(req_f), str) or not ref[req_f].strip():
+                        raise EngineError(
+                            "INVALID_PLAN",
+                            f"Slide '{sid}' evidence_refs[{ridx}] missing required '{req_f}'.",
+                        )
+                val = ref.get("value")
+                if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(float(val)):
+                    raise EngineError(
+                        "INVALID_PLAN",
+                        f"Slide '{sid}' evidence_refs[{ridx}] value must be a finite number.",
+                    )
+                fid = ref["fact_id"].strip()
+                fval = float(val)
+                funit = ref["unit"].strip()
+                fperiod = ref["period"].strip()
+                ref_fact_ids.add(fid)
+                if fid in seen_facts:
+                    prev_val, prev_unit, prev_period = seen_facts[fid]
+                    if abs(prev_val - fval) > 1e-6 or prev_unit != funit:
+                        raise EngineError(
+                            "INVALID_PLAN",
+                            f"Cross-slide fact_id '{fid}' conflict on slide '{sid}': "
+                            f"({fval} {funit}) != ({prev_val} {prev_unit}).",
+                        )
+                else:
+                    seen_facts[fid] = (fval, funit, fperiod)
+            declared_fids = sl.get("fact_ids")
+            if declared_fids is not None:
+                if not isinstance(declared_fids, list) or any(
+                    not isinstance(x, str) or x.strip() not in ref_fact_ids for x in declared_fids
+                ):
+                    raise EngineError(
+                        "INVALID_PLAN",
+                        f"Slide '{sid}' fact_ids must all be backed by evidence_refs.",
+                    )
+
+        # Matrix / Native Table Axis-Before-Grid validation
+        native_tables = sl.get("native_tables")
+        has_tables = isinstance(native_tables, list) and len(native_tables) > 0
+        if sl.get("pattern_id") == "P04_option_matrix" or has_tables:
+            axis_fields = ("row_axis", "column_axis", "claim_served", "row_granularity")
+            slide_has_all = all(isinstance(sl.get(k), str) and sl[k].strip() for k in axis_fields)
+            if has_tables and not slide_has_all:
+                for tidx, tbl in enumerate(native_tables):
+                    if not isinstance(tbl, dict) or not all(
+                        isinstance(tbl.get(k), str) and tbl[k].strip() for k in axis_fields
+                    ):
+                        raise EngineError(
+                            "INVALID_PLAN",
+                            f"Slide '{sid}' native_tables[{tidx}] requires {', '.join(axis_fields)}.",
+                        )
+            elif not slide_has_all:
+                missing = [k for k in axis_fields if not isinstance(sl.get(k), str) or not sl[k].strip()]
+                raise EngineError(
+                    "INVALID_PLAN",
+                    f"Matrix/table slide '{sid}' missing axis contract fields: {', '.join(missing)}.",
+                )
     return slides
+
+
+validate_plan_schema = validate_storyline_plan
 
 
 def invalidate_build_state(rdir: Path, state: dict[str, Any]) -> None:
@@ -168,6 +251,7 @@ def get_run_details(workspace_root: str | Path, run_id: str) -> dict[str, Any]:
         ("storyline_plan", "storyline_plan.json"),
         ("build_manifest", "build_manifest.json"),
         ("qa_report", "qa_report.json"),
+        ("review_report", "review_report.json"),
         ("review_patch_request", "review_patch_request.json"),
     ):
         fpath = rdir / fname
@@ -183,7 +267,7 @@ def resolve_active_slides(rdir: Path, state: dict[str, Any], plan_doc: dict[str,
     """Return ordered [(slide_id, svg_path)] for the currently authoritative revision."""
     ordered_plan = sorted(
         plan_doc.get("slides", []),
-        key=lambda s: (s.get("seq", 999), s["slide_id"]),
+        key=lambda s: (s.get("seq", 10**9), slide_svg_sort_key(Path(str(s["slide_id"])))),
     )
     mode = state.get("authoritative_mode", "svg_authored")
     if mode == "pptx_roundtrip":
@@ -194,7 +278,7 @@ def resolve_active_slides(rdir: Path, state: dict[str, Any], plan_doc: dict[str,
         authoring_dir = rt_dir / "authoring-svg-flat"
         if not authoring_dir.is_dir():
             raise EngineError("BUILD_FAILED", f"Missing roundtrip authoring directory: {authoring_dir}")
-        rt_svgs = sorted(authoring_dir.glob("slide_*.svg"))
+        rt_svgs = sorted(authoring_dir.glob("slide_*.svg"), key=slide_svg_sort_key)
         if len(rt_svgs) != len(ordered_plan):
             raise EngineError(
                 "BUILD_FAILED",
@@ -484,3 +568,79 @@ def compile_slide(
         invalidate_build_state(rdir, state)
         save_run_state(rdir, state)
         return {"ok": True, "slide_id": slide_id, "svg_sha256": svg_sha, "page_dir": str(pdir)}
+
+
+def save_review_report(
+    workspace_root: str | Path,
+    run_id: str,
+    report_data: Any,
+) -> dict[str, Any]:
+    """Validate and persist blind review Adoption Table into review_report.json."""
+    rdir = run_dir_for(workspace_root, run_id)
+    with run_lock(rdir):
+        load_run_state(rdir)
+        if not isinstance(report_data, dict):
+            raise EngineError("INVALID_REVIEW_REPORT", "Review report must be a JSON object.")
+        is_isolated = report_data.get("is_isolated")
+        if not isinstance(is_isolated, bool):
+            raise EngineError("INVALID_REVIEW_REPORT", "review_report.is_isolated must be a strict boolean.")
+        findings = report_data.get("findings")
+        if not isinstance(findings, list):
+            raise EngineError("INVALID_REVIEW_REPORT", "review_report.findings must be a list.")
+
+        valid_categories = {"language", "logic", "fact", "layout"}
+        valid_decisions = {"accept", "reject", "needs_user"}
+        accepted_pages: list[str] = []
+        norm_findings: list[dict[str, Any]] = []
+        for idx, item in enumerate(findings):
+            if not isinstance(item, dict):
+                raise EngineError("INVALID_REVIEW_REPORT", f"Finding #{idx} must be an object.")
+            page_id = item.get("page_id")
+            if not isinstance(page_id, str) or not page_id.strip():
+                raise EngineError("INVALID_REVIEW_REPORT", f"Finding #{idx} requires non-empty page_id.")
+            category = str(item.get("category", "")).strip()
+            if category not in valid_categories:
+                raise EngineError(
+                    "INVALID_REVIEW_REPORT",
+                    f"Finding #{idx} invalid category {category!r}; expected {sorted(valid_categories)}.",
+                )
+            issue = item.get("issue")
+            if not isinstance(issue, str) or not issue.strip():
+                raise EngineError("INVALID_REVIEW_REPORT", f"Finding #{idx} requires non-empty issue.")
+            decision = str(item.get("decision", "")).strip()
+            if decision not in valid_decisions:
+                raise EngineError(
+                    "INVALID_REVIEW_REPORT",
+                    f"Finding #{idx} invalid decision {decision!r}; expected {sorted(valid_decisions)}.",
+                )
+            reason = item.get("reason")
+            if not isinstance(reason, str) or not reason.strip():
+                raise EngineError("INVALID_REVIEW_REPORT", f"Finding #{idx} requires non-empty reason.")
+            norm_item = {**item, "page_id": page_id.strip(), "category": category, "decision": decision}
+            norm_findings.append(norm_item)
+            if decision == "accept":
+                accepted_pages.append(page_id.strip())
+
+        report_doc = {
+            **report_data,
+            "schema_version": "1.0",
+            "run_id": run_id,
+            "is_isolated": is_isolated,
+            "findings": norm_findings,
+            "accepted_pages": sorted(set(accepted_pages)),
+            "recorded_at": _utc_now(),
+        }
+        report_sha = canonical_sha256({k: v for k, v in report_doc.items() if k != "recorded_at"})
+        report_doc["report_sha256"] = report_sha
+        out_path = rdir / "review_report.json"
+        atomic_write_json(out_path, report_doc)
+        return {
+            "ok": True,
+            "run_id": run_id,
+            "is_isolated": is_isolated,
+            "findings_count": len(norm_findings),
+            "accepted_count": len(accepted_pages),
+            "accepted_pages": report_doc["accepted_pages"],
+            "report_path": str(out_path),
+            "report_sha256": report_sha,
+        }

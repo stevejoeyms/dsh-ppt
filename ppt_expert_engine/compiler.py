@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import posixpath
 import shutil
@@ -243,7 +244,7 @@ def build_pptx(
             atomic_write_text(staging / "spec_lock.md", _synthesize_spec_lock(contract, primary_language=lang))
 
             # Enforce deterministic pre-compile hard gate before compiling PPTX
-            pre_res = lint_pre_svgs(staged_svgs, contract, run_vendor_checker=False)
+            pre_res = lint_pre_svgs(staged_svgs, contract, run_vendor_checker=False, require_6zones=not is_rt)
             if not pre_res["ok"]:
                 raise EngineError(
                     "PRE_GATE_FAILED",
@@ -315,6 +316,14 @@ def build_pptx(
                 ordered_slide_ids=[sid for sid, _ in active_slides],
             )
 
+            roundtrip_receipt = None
+            if is_rt:
+                roundtrip_receipt = parse_roundtrip_receipt(
+                    rt_dir,
+                    tmp_pptx.stem,
+                    expected_slide_count=len(active_slides),
+                )
+
             atomic_write_bytes(dest_pptx, tmp_pptx.read_bytes())
             export_sha = file_sha256(dest_pptx)
             manifest = {
@@ -323,6 +332,7 @@ def build_pptx(
                 "revision": int(state.get("revision", 1)),
                 "authoritative_mode": state.get("authoritative_mode", "svg_authored"),
                 **({"active_roundtrip_dir": state["active_roundtrip_dir"]} if is_rt and state.get("active_roundtrip_dir") else {}),
+                **({"roundtrip_receipt": roundtrip_receipt} if roundtrip_receipt is not None else {}),
                 "contract_sha256": state["contract_sha256"],
                 "confirmed_plan_sha256": canonical_plan_sha256(plan_doc),
                 "ordered_slides": ordered_manifest,
@@ -348,7 +358,118 @@ def build_pptx(
                 "slide_count": len(staged_svgs),
                 "native_charts_and_tables": has_native,
                 "native_counts": native_counts,
+                **({"roundtrip_receipt": roundtrip_receipt} if roundtrip_receipt is not None else {}),
             }
         finally:
             if staging.exists():
                 shutil.rmtree(staging, ignore_errors=True)
+
+
+def parse_roundtrip_receipt(
+    project_dir: Path,
+    output_stem: str,
+    expected_slide_count: int,
+    target_slide_numbers: set[int] | None = None,
+    require_zero_rebuild: bool = False,
+) -> dict[str, Any]:
+    """Parse and validate ppt-master postflight JSON 4-bucket roundtrip receipt."""
+    report_path = project_dir / "validation" / f"{output_stem}.report.json"
+    if not report_path.is_file():
+        raise EngineError(
+            "ROUNDTRIP_RECEIPT_MISSING",
+            f"Missing ppt-master postflight receipt: {report_path}",
+        )
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise EngineError("ROUNDTRIP_RECEIPT_INVALID", f"Invalid JSON in {report_path}: {exc}") from exc
+
+    art = (report.get("source") or {}).get("authoring_roundtrip")
+    if not isinstance(art, dict):
+        raise EngineError("ROUNDTRIP_RECEIPT_INVALID", "Postflight receipt missing source.authoring_roundtrip.")
+    summary = art.get("export_summary")
+    if not isinstance(summary, dict):
+        raise EngineError("ROUNDTRIP_RECEIPT_INVALID", "Postflight receipt missing export_summary.")
+
+    buckets = ("passthrough", "cloned_passthrough", "patched", "rebuilt")
+    counts: dict[str, int] = {}
+    for b in buckets:
+        val = summary.get(b, 0)
+        if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+            raise EngineError("ROUNDTRIP_RECEIPT_INVALID", f"Invalid bucket count {b}={val!r}.")
+        counts[b] = val
+    bucket_sum = sum(counts.values())
+    output_pages = summary.get("output_pages", bucket_sum)
+    if bucket_sum != expected_slide_count or output_pages != expected_slide_count:
+        raise EngineError(
+            "ROUNDTRIP_RECEIPT_INVALID",
+            f"Roundtrip bucket sum ({bucket_sum}) / output_pages ({output_pages}) != expected slides ({expected_slide_count}).",
+            {"export_summary": summary, "expected_slide_count": expected_slide_count},
+        )
+    if require_zero_rebuild and counts["rebuilt"] != 0:
+        raise EngineError(
+            "ROUNDTRIP_UNEXPECTED_REBUILD",
+            f"Delivery-only roundtrip expected rebuilt=0, got {counts['rebuilt']}.",
+            {"export_summary": summary},
+        )
+
+    passthrough_info = art.get("source_slide_passthrough") or {}
+    slide_entries = passthrough_info.get("slides") if isinstance(passthrough_info, dict) else None
+    passthrough_slides: list[int] = []
+    rebuilt_slides: list[int] = []
+    if isinstance(slide_entries, list) and slide_entries:
+        for entry in slide_entries:
+            if isinstance(entry, dict):
+                snum = entry.get("slide_number") or entry.get("output_slide_number") or entry.get("source_slide_number")
+                outcome = str(entry.get("outcome") or entry.get("bucket") or entry.get("status") or "").strip().lower()
+                if snum is None:
+                    continue
+                snum_int = int(snum)
+                if outcome in {"passthrough", "cloned_passthrough", "patched"} or entry.get("passthrough") is True:
+                    passthrough_slides.append(snum_int)
+                elif outcome == "rebuilt" or entry.get("rebuilt") is True:
+                    rebuilt_slides.append(snum_int)
+            elif isinstance(entry, int):
+                passthrough_slides.append(entry)
+
+    if target_slide_numbers is not None:
+        unexpected = [s for s in rebuilt_slides if s not in target_slide_numbers]
+        if unexpected:
+            raise EngineError(
+                "ROUNDTRIP_UNEXPECTED_REBUILD",
+                f"Untargeted slides unexpectedly rebuilt in roundtrip: {unexpected}",
+                {"unexpected_rebuilt": unexpected, "target_slides": sorted(target_slide_numbers)},
+            )
+        expected_untargeted = set(range(1, expected_slide_count + 1)) - target_slide_numbers
+        if expected_untargeted:
+            if isinstance(slide_entries, list):
+                missing_passthrough = sorted(expected_untargeted - set(passthrough_slides))
+                if missing_passthrough:
+                    raise EngineError(
+                        "ROUNDTRIP_UNEXPECTED_REBUILD",
+                        f"Untargeted slides missing from roundtrip passthrough list: {missing_passthrough}",
+                        {
+                            "missing_passthrough": missing_passthrough,
+                            "passthrough_slides": sorted(set(passthrough_slides)),
+                            "target_slides": sorted(target_slide_numbers),
+                        },
+                    )
+            elif (counts["passthrough"] + counts["cloned_passthrough"]) < len(expected_untargeted):
+                raise EngineError(
+                    "ROUNDTRIP_UNEXPECTED_REBUILD",
+                    "Roundtrip passthrough count is smaller than untargeted slide count.",
+                    {"export_summary": summary, "target_slides": sorted(target_slide_numbers)},
+                )
+        if not rebuilt_slides and counts["rebuilt"] > len(target_slide_numbers):
+            raise EngineError(
+                "ROUNDTRIP_UNEXPECTED_REBUILD",
+                f"Roundtrip rebuilt count ({counts['rebuilt']}) exceeds targeted slides ({len(target_slide_numbers)}).",
+                {"export_summary": summary, "target_slides": sorted(target_slide_numbers)},
+            )
+
+    return {
+        "report_path": str(report_path),
+        "export_summary": {**counts, "output_pages": output_pages},
+        "passthrough_slides": sorted(set(passthrough_slides)),
+        "rebuilt_slides": sorted(set(rebuilt_slides)),
+    }

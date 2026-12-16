@@ -30,6 +30,8 @@ export const ALLOWED_COMMANDS = [
   "qa-gate",
   "unpack-roundtrip",
   "apply-review-patch",
+  "save-review-report",
+  "render-preview",
 ];
 
 export const name = "ppt-expert";

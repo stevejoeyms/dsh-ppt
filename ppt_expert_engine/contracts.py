@@ -124,6 +124,7 @@ def freeze_contract(
         "color_slots": theme["color_slots"],
         "budget_ratio": theme["budget_ratio"],
         "dual_encoding": theme["dual_encoding"],
+        "brand_compliance": theme["brand_compliance"],
         "anchors": {
             "anchor_a_svg": f"templates/{template_alias}/anchors/anchor_a.svg",
             "anchor_b_svg": f"templates/{template_alias}/anchors/anchor_b.svg",

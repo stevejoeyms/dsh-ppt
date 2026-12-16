@@ -21,4 +21,6 @@
 - **Deck 级**：① 目标与受众清晰度 ② Storyline 连贯性 ③ 证据链与边界透明度 ④ 场景任务完成度。
 - **Slide 级**：① 页面职责 ② 观点-证据匹配 ③ 图表选型 ④ 视觉层级与语义一致 ⑤ 排版精度与场景适配。
 - **5 遍快扫**：纯标题通读 → 遮标题穿透 → 数据勾稽审计 → 3 秒扫视/眯眼/黑白灰度三联测 → PDF 快翻 6 区零跳动检查。
+- **独立盲审与采纳表**：按 `presets/blind_review.md` 执行隔离上下文盲审并调用 `save-review-report` 落盘 `review_report.json`，仅 `accept` 项进入 `apply-review-patch`；矩阵/表格页同时核查「轴先于格」四要素（`row_axis` / `column_axis` / `claim_served` / `row_granularity`）。
+- **品牌可信度边界**：遵守 `design_contract.theme.brand_compliance`（`generic | approx | verified` 与 `logo_policy`）；`approx` 严禁宣称官方规范，`logo_policy: none` 严禁自行绘制客户 Logo。
 - **Win/Mac/WPS 跨端红线**：文本与图表显性声明 `<a:latin>` 与 `<a:ea>`；文本框预留 10%–15% 宽度余量；禁用 `normAutofit`、SmartArt 与高危 SVG `<filter>`/`<mask>`；表格显性声明列宽与单元格边距。

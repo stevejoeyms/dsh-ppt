@@ -32,7 +32,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from ppt_expert_engine.contracts import freeze_contract
+from ppt_expert_engine.contracts import freeze_contract, list_assets
 from ppt_expert_engine.distill import distill_template, registry_path, resolve_template_dir
 from ppt_expert_engine.errors import EngineError
 from ppt_expert_engine.preset_loader import load_preset
@@ -603,6 +603,138 @@ class TestPresetsThemesDistill(unittest.TestCase):
                 workspace_root=self.ws,
             )
         self.assertEqual(ctx_tamper.exception.code, "TEMPLATE_CORRUPT")
+
+    # ------------------------------------------------------------------
+    # 10. Brand compliance metadata defaults, validation, and hash isolation
+    # ------------------------------------------------------------------
+    def test_10_brand_compliance_metadata_and_hash_isolation(self) -> None:
+        # 10a. Legacy theme without brand_compliance defaults to generic + none
+        legacy_res = validate_theme_dict(_valid_theme_dict("legacy-no-bc"))
+        self.assertEqual(
+            legacy_res["theme"]["brand_compliance"],
+            {
+                "color_status": "generic",
+                "source_reference": None,
+                "logo_policy": "none",
+                "rights_note": "",
+            },
+        )
+
+        # 10b. Identical color_slots with differing brand_compliance (approx vs verified)
+        # -> identical template tokens_hash in freeze_contract(), different effective_theme_hash,
+        # and brand_compliance preserved in design_contract.json & list_assets().
+        theme_approx = {
+            **_valid_theme_dict("client-approx"),
+            "brand_compliance": {
+                "color_status": "approx",
+                "source_reference": None,
+                "logo_policy": "user_provided",
+                "rights_note": "Approximate client palette without official brand book.",
+            },
+        }
+        theme_verified = {
+            **_valid_theme_dict("client-verified"),
+            "brand_compliance": {
+                "color_status": "verified",
+                "source_reference": "Acme Brand Guidelines v4.2 (2026)",
+                "logo_policy": "official_only",
+                "rights_note": "Verified against official guidelines.",
+            },
+        }
+        # Also verify identical theme_id + identical color_slots + different brand_compliance splits effective_theme_hash
+        theme_verified_same_id = {**theme_verified, "theme_id": "client-approx"}
+
+        approx_path = self.ws / "theme_approx.json"
+        verified_path = self.ws / "theme_verified.json"
+        verified_same_id_path = self.ws / "theme_verified_same_id.json"
+        approx_path.write_text(json.dumps(theme_approx), encoding="utf-8")
+        verified_path.write_text(json.dumps(theme_verified), encoding="utf-8")
+        verified_same_id_path.write_text(json.dumps(theme_verified_same_id), encoding="utf-8")
+
+        out_approx = self.ws / "contract_approx.json"
+        out_verified = self.ws / "contract_verified.json"
+        out_verified_same = self.ws / "contract_verified_same.json"
+
+        fc_approx = freeze_contract(
+            "corp-default",
+            theme_id=approx_path,
+            output_path=out_approx,
+            workspace_root=self.ws,
+        )
+        fc_verified = freeze_contract(
+            "corp-default",
+            theme_id=verified_path,
+            output_path=out_verified,
+            workspace_root=self.ws,
+        )
+        fc_verified_same = freeze_contract(
+            "corp-default",
+            theme_id=verified_same_id_path,
+            output_path=out_verified_same,
+            workspace_root=self.ws,
+        )
+
+        self.assertEqual(fc_approx["tokens_hash"], fc_verified["tokens_hash"])
+        self.assertEqual(fc_approx["tokens_hash"], fc_verified_same["tokens_hash"])
+        self.assertNotEqual(fc_approx["effective_theme_hash"], fc_verified["effective_theme_hash"])
+        self.assertNotEqual(fc_approx["effective_theme_hash"], fc_verified_same["effective_theme_hash"])
+
+        contract_approx = json.loads(out_approx.read_text(encoding="utf-8"))
+        contract_verified = json.loads(out_verified.read_text(encoding="utf-8"))
+        self.assertEqual(contract_approx["brand_compliance"], theme_approx["brand_compliance"])
+        self.assertEqual(contract_verified["brand_compliance"], theme_verified["brand_compliance"])
+
+        # Built-in list_assets() preserves brand_compliance on themes
+        builtin_assets = list_assets()
+        self.assertTrue(builtin_assets["ok"])
+        for t in builtin_assets["themes"]:
+            self.assertIn("brand_compliance", t)
+            self.assertIn(t["brand_compliance"]["color_status"], {"generic", "approx", "verified"})
+
+        # Isolated themes dir verifies list_assets() preserves our approx & verified brand_compliance
+        iso_themes = self.ws / "iso_themes"
+        iso_themes.mkdir()
+        (iso_themes / "client-approx.json").write_text(json.dumps(theme_approx), encoding="utf-8")
+        (iso_themes / "client-verified.json").write_text(json.dumps(theme_verified), encoding="utf-8")
+        with mock.patch("ppt_expert_engine.theme_validator._themes_dir", return_value=iso_themes):
+            assets = list_assets()
+        by_id = {t["theme_id"]: t for t in assets["themes"]}
+        self.assertEqual(by_id["client-approx"]["brand_compliance"], theme_approx["brand_compliance"])
+        self.assertEqual(by_id["client-verified"]["brand_compliance"], theme_verified["brand_compliance"])
+
+        # 10c. Fail-closed brand_compliance validation
+        invalid_bc_cases = [
+            (
+                "verified_empty_source",
+                {"color_status": "verified", "source_reference": "", "logo_policy": "official_only"},
+            ),
+            (
+                "verified_none_source",
+                {"color_status": "verified", "source_reference": None, "logo_policy": "none"},
+            ),
+            (
+                "verified_empty_list_source",
+                {"color_status": "verified", "source_reference": [], "logo_policy": "none"},
+            ),
+            (
+                "verified_empty_dict_source",
+                {"color_status": "verified", "source_reference": {}, "logo_policy": "none"},
+            ),
+            (
+                "invalid_color_status",
+                {"color_status": "official_fake", "source_reference": "x", "logo_policy": "none"},
+            ),
+            (
+                "invalid_logo_policy",
+                {"color_status": "approx", "source_reference": None, "logo_policy": "bad"},
+            ),
+        ]
+        for label, bc in invalid_bc_cases:
+            with self.subTest(case=label):
+                bad_theme = {**_valid_theme_dict(f"bad-{label}"), "brand_compliance": bc}
+                with self.assertRaises(EngineError) as ctx:
+                    validate_theme_dict(bad_theme)
+                self.assertEqual(ctx.exception.code, "THEME_VALIDATION_FAILED")
 
 
 if __name__ == "__main__":

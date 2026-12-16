@@ -43,17 +43,19 @@ def _parse_px(raw: str | None, default: float | None = None) -> float | None:
     if raw is None:
         return default
     cleaned = str(raw).strip().lower()
-    for unit in ("px", "pt"):
-        if cleaned.endswith(unit):
-            cleaned = cleaned[: -len(unit)].strip()
-            break
+    scale = 1.0
+    if cleaned.endswith("pt"):
+        cleaned = cleaned[:-2].strip()
+        scale = 96.0 / 72.0
+    elif cleaned.endswith("px"):
+        cleaned = cleaned[:-2].strip()
     if not cleaned:
         return default
     try:
         val = float(cleaned)
     except ValueError:
         return default
-    return val if math.isfinite(val) else default
+    return (val * scale) if math.isfinite(val) else default
 
 
 def _estimate_text_width_px(text: str, font_size: float) -> float:
@@ -75,15 +77,19 @@ def _parse_bounds(raw: str | None) -> tuple[float, float, float, float] | None:
     if len(parts) != 4:
         return None
     try:
-        return float(parts[0]), float(parts[1]), float(parts[2]), float(parts[3])
+        vals = tuple(float(p) for p in parts)
     except ValueError:
         return None
+    if not all(math.isfinite(v) for v in vals) or vals[2] < 0 or vals[3] < 0:
+        return None
+    return vals[0], vals[1], vals[2], vals[3]
 
 
 def lint_pre_svgs(
     svg_paths: list[Path],
     contract: dict[str, Any],
     run_vendor_checker: bool = True,
+    require_6zones: bool = True,
 ) -> dict[str, Any]:
     """Run deterministic pre-compile checks on SVG files."""
     findings: list[dict[str, Any]] = []
@@ -113,6 +119,7 @@ def lint_pre_svgs(
             continue
 
         # 1. Forbidden <filter> / <mask>
+        seen_zones: set[str] = set()
         for elem in root.iter():
             tag = elem.tag.split("}")[-1].lower()
             if tag in {"filter", "mask"}:
@@ -132,12 +139,22 @@ def lint_pre_svgs(
                         }
                     )
 
-            # 3. 6-zone 0-jitter check
+            # 3. 6-zone 0-jitter & finite bounds check
+            raw_bounds = elem.attrib.get("data-pptx-bounds")
+            if raw_bounds is not None and _parse_bounds(raw_bounds) is None:
+                findings.append(
+                    {
+                        "page_id": page_id,
+                        "rule_id": "INVALID_ZONE_BOUNDS",
+                        "message": f"Non-finite or malformed data-pptx-bounds={raw_bounds!r} on id={elem.attrib.get('id', '')!r}.",
+                    }
+                )
             eid = elem.attrib.get("id", "")
             if eid in zone_id_map:
+                seen_zones.add(eid)
                 zkey = zone_id_map[eid]
                 expected = zones_6.get(zkey)
-                actual = _parse_bounds(elem.attrib.get("data-pptx-bounds"))
+                actual = _parse_bounds(raw_bounds)
                 if expected and actual:
                     for idx, dim in enumerate(("x", "y", "w", "h")):
                         if abs(actual[idx] - float(expected[dim])) > 0.5:
@@ -236,49 +253,82 @@ def lint_pre_svgs(
             parent_y = _parse_px(t.attrib.get("y"))
 
             tspans = [c for c in t if c.tag.split("}")[-1].lower() == "tspan"]
-            lines: list[tuple[str, float | None, float | None, str, float, bool, str]] = []
+            # Each line entry: (lx, ly, lanchor, segments: list[tuple[raw_txt, fill, fsize, bold]])
+            line_groups: list[tuple[float | None, float | None, str, list[tuple[str, str, float, bool]]]] = []
             if tspans:
                 cur_y = parent_y
+                cur_group: tuple[float | None, float | None, str, list[tuple[str, str, float, bool]]] | None = None
+                head_raw = t.text or ""
+                if head_raw.strip():
+                    cur_group = (
+                        parent_x,
+                        parent_y,
+                        anchor,
+                        [(head_raw, (t.attrib.get("fill") or "").strip(), fsize, is_bold)],
+                    )
                 for sp in tspans:
-                    ltxt = "".join(sp.itertext()).strip()
+                    ltxt_raw = "".join(sp.itertext())
+                    tail_raw = sp.tail or ""
+                    has_x = "x" in sp.attrib
+                    has_y = "y" in sp.attrib
+                    dy_val = _parse_px(sp.attrib.get("dy"), 0.0) or 0.0 if "dy" in sp.attrib else 0.0
+                    repositioned = has_x or has_y or abs(dy_val) > 1e-6
                     lx = _parse_px(sp.attrib.get("x"), parent_x)
-                    if "y" in sp.attrib:
+                    if has_y:
                         cur_y = _parse_px(sp.attrib.get("y"), cur_y)
                     elif "dy" in sp.attrib:
-                        dy = _parse_px(sp.attrib.get("dy"), 0.0) or 0.0
-                        cur_y = (cur_y if cur_y is not None else 0.0) + dy
-                    if ltxt:
-                        lfill = (sp.attrib.get("fill") or t.attrib.get("fill") or "").strip()
-                        lfsize = _parse_px(sp.attrib.get("font-size"), fsize) or fsize
-                        lbold = (
-                            str(sp.attrib.get("font-weight", "")).lower() in {"bold", "700", "800", "900"}
-                            if "font-weight" in sp.attrib
-                            else is_bold
-                        )
-                        lanchor = str(sp.attrib.get("text-anchor", anchor)).strip().lower()
-                        lines.append((ltxt, lx, cur_y, lfill, lfsize, lbold, lanchor))
+                        cur_y = (cur_y if cur_y is not None else 0.0) + dy_val
+
+                    lfill = (sp.attrib.get("fill") or t.attrib.get("fill") or "").strip()
+                    lfsize = _parse_px(sp.attrib.get("font-size"), fsize) or fsize
+                    lbold = (
+                        str(sp.attrib.get("font-weight", "")).lower() in {"bold", "700", "800", "900"}
+                        if "font-weight" in sp.attrib
+                        else is_bold
+                    )
+                    lanchor = str(sp.attrib.get("text-anchor", anchor)).strip().lower()
+
+                    if cur_group is None or repositioned:
+                        if cur_group is not None:
+                            line_groups.append(cur_group)
+                        cur_group = (lx, cur_y, lanchor, [])
+                    if ltxt_raw.strip() or (cur_group[3] and ltxt_raw):
+                        cur_group[3].append((ltxt_raw, lfill, lfsize, lbold))
+                    if tail_raw.strip() or (cur_group[3] and tail_raw):
+                        cur_group[3].append((tail_raw, (t.attrib.get("fill") or "").strip(), fsize, is_bold))
+                if cur_group is not None and cur_group[3]:
+                    line_groups.append(cur_group)
             else:
                 txt = "".join(t.itertext()).strip()
                 if txt:
-                    lines.append((txt, parent_x, parent_y, (t.attrib.get("fill") or "").strip(), fsize, is_bold, anchor))
+                    line_groups.append(
+                        (parent_x, parent_y, anchor, [(txt, (t.attrib.get("fill") or "").strip(), fsize, is_bold)])
+                    )
 
-            for ltxt, lx, ly, lfill, lfsize, lbold, lanchor in lines:
+            for lx, ly, lanchor, segs in line_groups:
+                if not segs:
+                    continue
                 bg_hex = _enclosing_bg(lx, ly, group_bg)
                 bg_rgb = _parse_hex(bg_hex, "bg")
-                if _HEX_RE.match(lfill):
-                    cr = contrast_ratio(_parse_hex(lfill, "text"), bg_rgb)
-                    is_large = lfsize >= 24.0 or (lbold and lfsize >= 18.66)
-                    req = 3.0 if is_large else 4.5
-                    if cr < req:
-                        findings.append(
-                            {
-                                "page_id": page_id,
-                                "rule_id": "WCAG_CONTRAST_FAIL",
-                                "message": f"Text {ltxt[:25]!r} contrast {cr:.2f}:1 < {req}:1 against {bg_hex}.",
-                            }
-                        )
-                if bounds is not None and lx is not None:
-                    est_w = _estimate_text_width_px(ltxt, lfsize) * (1.0 + margin_ratio)
+                for seg_txt, seg_fill, seg_fsize, seg_bold in segs:
+                    if not seg_txt.strip():
+                        continue
+                    if _HEX_RE.match(seg_fill):
+                        cr = contrast_ratio(_parse_hex(seg_fill, "text"), bg_rgb)
+                        is_large = seg_fsize >= 24.0 or (seg_bold and seg_fsize >= 18.66)
+                        req = 3.0 if is_large else 4.5
+                        if cr < req:
+                            findings.append(
+                                {
+                                    "page_id": page_id,
+                                    "rule_id": "WCAG_CONTRAST_FAIL",
+                                    "message": f"Text {seg_txt.strip()[:25]!r} contrast {cr:.2f}:1 < {req}:1 against {bg_hex}.",
+                                }
+                            )
+                full_line_txt = "".join(s[0] for s in segs).strip()
+                if bounds is not None and lx is not None and full_line_txt:
+                    raw_w = sum(_estimate_text_width_px(s[0], s[2]) for s in segs)
+                    est_w = raw_w * (1.0 + margin_ratio)
                     if lanchor == "middle":
                         left_edge, right_edge = lx - est_w / 2.0, lx + est_w / 2.0
                     elif lanchor == "end":
@@ -292,7 +342,7 @@ def lint_pre_svgs(
                                 "page_id": page_id,
                                 "rule_id": "TEXT_HEADROOM_OVERFLOW",
                                 "message": (
-                                    f"Text {ltxt[:25]!r} with {int(margin_ratio*100)}% buffer "
+                                    f"Text {full_line_txt[:25]!r} with {int(margin_ratio*100)}% buffer "
                                     f"[{left_edge:.1f}..{right_edge:.1f}] exceeds bound [{bound_left:.1f}..{bound_right:.1f}]."
                                 ),
                             }
@@ -318,6 +368,17 @@ def lint_pre_svgs(
             if t.tag.split("}")[-1].lower() == "text" and id(t) not in checked_text_ids:
                 checked_text_ids.add(id(t))
                 _check_text_node(t, None, "#FFFFFF")
+
+        if require_6zones and zones_6:
+            for zid, zkey in zone_id_map.items():
+                if zkey in zones_6 and zid not in seen_zones:
+                    findings.append(
+                        {
+                            "page_id": page_id,
+                            "rule_id": "ZONE_6_MISSING",
+                            "message": f"Required 6-zone container '{zid}' is missing.",
+                        }
+                    )
 
     if run_vendor_checker and svg_paths:
         with tempfile.TemporaryDirectory() as vtmp:
@@ -525,21 +586,32 @@ def lint_post_pptx(pptx_path: Path, expected_slide_count: int | None = None) -> 
     return {"ok": len(findings) == 0, "stage": "post", "findings": findings}
 
 
-def run_qa_gate(workspace_root: str | Path, run_id: str) -> dict[str, Any]:
-    """Run full deterministic pre + post QA gate on a run and persist qa_report.json."""
+def run_qa_gate(
+    workspace_root: str | Path,
+    run_id: str,
+    *,
+    candidate_state: dict[str, Any] | None = None,
+    candidate_manifest: dict[str, Any] | None = None,
+    candidate_pptx: Path | None = None,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """Run full deterministic pre + post QA gate on a run and persist qa_report.json when commit=True."""
     rdir = run_dir_for(workspace_root, run_id)
     with run_lock(rdir):
-        state = load_run_state(rdir)
+        state = dict(candidate_state) if candidate_state is not None else load_run_state(rdir)
         contract = verify_contract_integrity(rdir)
         plan_doc = require_confirmed_plan(rdir, state, check_circuit_breaker=True)
 
-        bm_path = rdir / "build_manifest.json"
-        if not bm_path.is_file():
-            raise EngineError(
-                "STALE_BUILD_ARTIFACT",
-                "Missing build_manifest.json; run build-pptx before qa-gate.",
-            )
-        manifest = json.loads(bm_path.read_text(encoding="utf-8"))
+        if candidate_manifest is not None:
+            manifest = dict(candidate_manifest)
+        else:
+            bm_path = rdir / "build_manifest.json"
+            if not bm_path.is_file():
+                raise EngineError(
+                    "STALE_BUILD_ARTIFACT",
+                    "Missing build_manifest.json; run build-pptx before qa-gate.",
+                )
+            manifest = json.loads(bm_path.read_text(encoding="utf-8"))
         if manifest.get("stale") is True:
             raise EngineError(
                 "STALE_BUILD_ARTIFACT",
@@ -568,7 +640,9 @@ def run_qa_gate(workspace_root: str | Path, run_id: str) -> dict[str, Any]:
                 "Active slide SVG hashes do not match build_manifest.json; rebuild via build-pptx.",
             )
 
-        pptx_path = Path(manifest.get("export_path") or state.get("export_pptx", rdir / "exports" / f"{run_id}.pptx"))
+        pptx_path = candidate_pptx or Path(
+            manifest.get("export_path") or state.get("export_pptx", rdir / "exports" / f"{run_id}.pptx")
+        )
         if not pptx_path.is_file() or file_sha256(pptx_path) != manifest.get("export_sha256"):
             raise EngineError(
                 "STALE_BUILD_ARTIFACT",
@@ -577,7 +651,7 @@ def run_qa_gate(workspace_root: str | Path, run_id: str) -> dict[str, Any]:
 
         svg_paths = [sp for _, sp in active_slides]
         is_rt = manifest.get("authoritative_mode") == "pptx_roundtrip"
-        pre_res = lint_pre_svgs(svg_paths, contract, run_vendor_checker=not is_rt)
+        pre_res = lint_pre_svgs(svg_paths, contract, run_vendor_checker=not is_rt, require_6zones=not is_rt)
         if is_rt and state.get("active_roundtrip_dir"):
             qc_rt = run_ppt_master_script(
                 "svg_quality_checker.py",
@@ -626,10 +700,11 @@ def run_qa_gate(workspace_root: str | Path, run_id: str) -> dict[str, Any]:
             "post_gate": post_res,
             "findings": all_findings,
         }
-        atomic_write_json(rdir / "qa_report.json", report)
-        state["stage"] = "ready" if status == "PASS" else "qa_blocked"
-        state["qa_passed"] = status == "PASS"
-        save_run_state(rdir, state)
+        if commit:
+            atomic_write_json(rdir / "qa_report.json", report)
+            state["stage"] = "ready" if status == "PASS" else "qa_blocked"
+            state["qa_passed"] = status == "PASS"
+            save_run_state(rdir, state)
         if status != "PASS":
             raise EngineError("QA_GATE_BLOCKED", f"QA gate blocked with {len(all_findings)} finding(s).", report)
         return {"ok": True, **report}
