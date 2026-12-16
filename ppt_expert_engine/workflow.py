@@ -28,6 +28,7 @@ from .security import (
     atomic_write_json,
     atomic_write_text,
     canonical_sha256,
+    file_sha256,
     parse_xml_safe,
     project_root,
     resolve_contained_path,
@@ -102,8 +103,7 @@ def run_lock(rdir: Path) -> Iterator[None]:
                 msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def file_sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+# file_sha256 is defined in security.py and re-exported here for backwards compatibility.
 
 
 def canonical_plan_sha256(plan_doc: dict[str, Any]) -> str:
@@ -217,33 +217,61 @@ def validate_storyline_plan(plan_data: Any) -> list[dict[str, Any]]:
 validate_plan_schema = validate_storyline_plan
 
 
+def invalidate_downstream_artifacts(
+    rdir: Path,
+    state: dict[str, Any],
+    *,
+    from_stage: str = "source",
+) -> None:
+    """Invalidate downstream build/QA artifacts without mutating immutable .review archives."""
+    if from_stage not in {"source", "build", "qa"}:
+        raise EngineError("INVALID_ARGUMENTS", f"Invalid from_stage: {from_stage!r}")
+    if from_stage in {"source", "build"}:
+        state["qa_passed"] = False
+    if from_stage == "source":
+        state.pop("last_build_manifest_sha256", None)
+        bm_path = rdir / "build_manifest.json"
+        if bm_path.exists():
+            try:
+                bm = json.loads(bm_path.read_text(encoding="utf-8"))
+            except Exception:
+                bm = {}
+            bm["stale"] = True
+            bm["invalidated_at"] = _utc_now()
+            atomic_write_json(bm_path, bm)
+    if from_stage in {"source", "build"}:
+        qa_path = rdir / "qa_report.json"
+        if qa_path.exists():
+            try:
+                qa = json.loads(qa_path.read_text(encoding="utf-8"))
+            except Exception:
+                qa = {}
+            qa["ok"] = False
+            qa["stale"] = True
+            qa["status"] = "STALE"
+            atomic_write_json(qa_path, qa)
+
+
 def invalidate_build_state(rdir: Path, state: dict[str, Any]) -> None:
     """Invalidate build manifest and prior QA certification whenever authoring inputs change."""
-    state["qa_passed"] = False
-    state.pop("last_build_manifest_sha256", None)
-    bm_path = rdir / "build_manifest.json"
-    if bm_path.exists():
-        try:
-            bm = json.loads(bm_path.read_text(encoding="utf-8"))
-        except Exception:
-            bm = {}
-        bm["stale"] = True
-        bm["invalidated_at"] = _utc_now()
-        atomic_write_json(bm_path, bm)
-    qa_path = rdir / "qa_report.json"
-    if qa_path.exists():
-        try:
-            qa = json.loads(qa_path.read_text(encoding="utf-8"))
-        except Exception:
-            qa = {}
-        qa["ok"] = False
-        qa["stale"] = True
-        qa["status"] = "STALE"
-        atomic_write_json(qa_path, qa)
+    invalidate_downstream_artifacts(rdir, state, from_stage="source")
+
+
+def _load_review_dir_json(path: Path, code: str, label: str) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise EngineError(code, f"Corrupt or unreadable {label} at {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise EngineError(code, f"{label} at {path} must be a JSON object.")
+    return data
 
 
 def get_run_details(workspace_root: str | Path, run_id: str) -> dict[str, Any]:
-    """Read-only run state + artifact summary for V1 CLI and V2 UI."""
+    """Read-only run state, artifact summary, immutable history, and delivery_decision."""
+    from .delivery import evaluate_delivery_gate
+    from .review import load_review_history
+
     rdir = run_dir_for(workspace_root, run_id, create=False)
     state = load_run_state(rdir)
     out: dict[str, Any] = {"ok": True, **state}
@@ -251,15 +279,32 @@ def get_run_details(workspace_root: str | Path, run_id: str) -> dict[str, Any]:
         ("storyline_plan", "storyline_plan.json"),
         ("build_manifest", "build_manifest.json"),
         ("qa_report", "qa_report.json"),
+        ("render_report", "render_report.json"),
         ("review_report", "review_report.json"),
         ("review_patch_request", "review_patch_request.json"),
     ):
         fpath = rdir / fname
         if fpath.is_file():
-            try:
-                out[key] = json.loads(fpath.read_text(encoding="utf-8"))
-            except Exception:
-                pass
+            out[key] = _load_review_dir_json(fpath, "INVALID_JSON", fname)
+
+    reviews = load_review_history(rdir)
+    renders: list[dict[str, Any]] = []
+    renders_dir = rdir / ".review" / "renders"
+    if renders_dir.is_dir():
+        for rfile in sorted(renders_dir.glob("*/render_report.json")):
+            renders.append(_load_review_dir_json(rfile, "INVALID_RENDER_REPORT", rfile.name))
+
+    patches: list[dict[str, Any]] = []
+    patches_dir = rdir / ".review" / "patches"
+    if patches_dir.is_dir():
+        for pfile in sorted(patches_dir.glob("*/receipt.json")):
+            patches.append(_load_review_dir_json(pfile, "INVALID_PATCH_SNAPSHOT", pfile.name))
+
+    gate = evaluate_delivery_gate(workspace_root, run_id)
+    out["history"] = {"renders": renders, "reviews": reviews, "patches": patches}
+    out["delivery_decision"] = gate["delivery_decision"]
+    out["evidence_milestone"] = gate["evidence_milestone"]
+    out["delivery_gate"] = gate
     return out
 
 
@@ -574,73 +619,10 @@ def save_review_report(
     workspace_root: str | Path,
     run_id: str,
     report_data: Any,
+    *,
+    strict: bool = False,
 ) -> dict[str, Any]:
-    """Validate and persist blind review Adoption Table into review_report.json."""
-    rdir = run_dir_for(workspace_root, run_id)
-    with run_lock(rdir):
-        load_run_state(rdir)
-        if not isinstance(report_data, dict):
-            raise EngineError("INVALID_REVIEW_REPORT", "Review report must be a JSON object.")
-        is_isolated = report_data.get("is_isolated")
-        if not isinstance(is_isolated, bool):
-            raise EngineError("INVALID_REVIEW_REPORT", "review_report.is_isolated must be a strict boolean.")
-        findings = report_data.get("findings")
-        if not isinstance(findings, list):
-            raise EngineError("INVALID_REVIEW_REPORT", "review_report.findings must be a list.")
+    """Delegate blind review persistence to ppt_expert_engine.review.save_review_report."""
+    from .review import save_review_report as _save_review_report
 
-        valid_categories = {"language", "logic", "fact", "layout"}
-        valid_decisions = {"accept", "reject", "needs_user"}
-        accepted_pages: list[str] = []
-        norm_findings: list[dict[str, Any]] = []
-        for idx, item in enumerate(findings):
-            if not isinstance(item, dict):
-                raise EngineError("INVALID_REVIEW_REPORT", f"Finding #{idx} must be an object.")
-            page_id = item.get("page_id")
-            if not isinstance(page_id, str) or not page_id.strip():
-                raise EngineError("INVALID_REVIEW_REPORT", f"Finding #{idx} requires non-empty page_id.")
-            category = str(item.get("category", "")).strip()
-            if category not in valid_categories:
-                raise EngineError(
-                    "INVALID_REVIEW_REPORT",
-                    f"Finding #{idx} invalid category {category!r}; expected {sorted(valid_categories)}.",
-                )
-            issue = item.get("issue")
-            if not isinstance(issue, str) or not issue.strip():
-                raise EngineError("INVALID_REVIEW_REPORT", f"Finding #{idx} requires non-empty issue.")
-            decision = str(item.get("decision", "")).strip()
-            if decision not in valid_decisions:
-                raise EngineError(
-                    "INVALID_REVIEW_REPORT",
-                    f"Finding #{idx} invalid decision {decision!r}; expected {sorted(valid_decisions)}.",
-                )
-            reason = item.get("reason")
-            if not isinstance(reason, str) or not reason.strip():
-                raise EngineError("INVALID_REVIEW_REPORT", f"Finding #{idx} requires non-empty reason.")
-            norm_item = {**item, "page_id": page_id.strip(), "category": category, "decision": decision}
-            norm_findings.append(norm_item)
-            if decision == "accept":
-                accepted_pages.append(page_id.strip())
-
-        report_doc = {
-            **report_data,
-            "schema_version": "1.0",
-            "run_id": run_id,
-            "is_isolated": is_isolated,
-            "findings": norm_findings,
-            "accepted_pages": sorted(set(accepted_pages)),
-            "recorded_at": _utc_now(),
-        }
-        report_sha = canonical_sha256({k: v for k, v in report_doc.items() if k != "recorded_at"})
-        report_doc["report_sha256"] = report_sha
-        out_path = rdir / "review_report.json"
-        atomic_write_json(out_path, report_doc)
-        return {
-            "ok": True,
-            "run_id": run_id,
-            "is_isolated": is_isolated,
-            "findings_count": len(norm_findings),
-            "accepted_count": len(accepted_pages),
-            "accepted_pages": report_doc["accepted_pages"],
-            "report_path": str(out_path),
-            "report_sha256": report_sha,
-        }
+    return _save_review_report(workspace_root, run_id, report_data, strict=strict)

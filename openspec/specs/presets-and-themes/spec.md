@@ -37,11 +37,15 @@
 - **THEN** `validate-theme` fails with `THEME_VALIDATION_FAILED`.
 
 ### Requirement: Context-Isolated Blind Review & Structured Adoption Table
-系统 SHALL 提供 `presets/blind_review.md` 与 `workflow.save_review_report()`（CLI `save-review-report --workspace <dir> --report-json <path_or_json>`），定义与生成推理隔离的盲审规约、反示例标题与「轴先于格」表格语义约束，并将评审结论落盘为结构化 `review_report.json`（含严格 bool `is_isolated`、`findings` 与 `accept|reject|needs_user` 采纳表）；`SKILL.md` 第 4 步 MUST 仅将 `accept` 项路由至 `apply-review-patch`，禁止把“至少 3 个缺陷”或 70 分制设为硬阻断门。
+系统 SHALL 提供 `presets/review_rules.yaml` SSOT 与 `ppt_expert_engine/review.py`（保留 `workflow.save_review_report` 兼容入口），维护不可变 `.review/reviews/round_NNN.json` 归档与 `review_report.json` 最新指针：v1 非绑定调用保持兼容（`delivery_eligible: false`）；严格或绑定哈希调用 MUST 校验 `qa_passed`、渲染哈希、逐页 PNG 证据（禁 `contact-sheet.png` 佐证 `G1..G3`/`resolved`）、`G1..G6` 与 5 遍快扫 `CheckResult`、`statuses` 结转、前序绑定哈希继承、复发振荡检测及非隔离上限 `READY_FOR_HUMAN`。
 
 #### Scenario: AC-16 结构化盲审采纳表落盘与非隔离显式标记
 - **WHEN** 调用 `save-review-report` 提交包含 `findings` 与采纳决策（`accept`/`reject`/`needs_user`）的 JSON，以及提交缺失 `decision`、非法 `decision` 或非布尔 `is_isolated: "true"` 的负例
 - **THEN** 合法报告成功写入 `review_report.json` 并如实保留 `is_isolated` 标志；非法决策、缺失 `page_id` 或非布尔 `is_isolated` MUST 以 `INVALID_REVIEW_REPORT` 拒绝且零写入；即使只有 1 条合法 `accept` 项也允许正常通过，不被“至少 3 缺陷”硬卡。
+
+#### Scenario: AC-24 严格评审证据链、Contact Sheet 禁令、未决结转与振荡熔断
+- **WHEN** 在严格模式下分别提交（a）引用错误 `page_id` PNG 哈希或用 `contact-sheet.png` 佐证 `G1`/`resolved` 的报告、（b）`G1` 为 `UNKNOWN` 却声明 `overall_verdict="PASS"` 的报告、（c）Round 1 仅复审目标页但漏掉 Round 0 未决 `high` Finding 或重复触发相同 `finding_fingerprint` 的报告
+- **THEN** （a）与（b）MUST 以 `INVALID_REVIEW_REPORT` Fail-Closed 拒绝且零修改既有 `.review/reviews/` 与 `review_report.json`；（c）系统自动结转 Round 0 未决 Finding（防止局部复审吞掉未决缺陷），并在相同指纹跨轮复发时标记 `oscillation_detected=true` 供 `delivery-gate` 阻断为 `NEEDS_HUMAN`；同时既有 v1 `AC-16` 兼容用例仍正常通过。
 
 ### Requirement: Brand Compliance Metadata & Hash Isolation
 系统 SHALL 支持主题配置中的 `brand_compliance` 元数据（`color_status: generic|approx|verified`、`source_reference`、`logo_policy: none|official_only|user_provided`、`rights_note`；缺省主题默认 `generic`），在 `theme_validator.py` 规范化阶段校验（`verified` 必须含非空 `source_reference`，非 dict 拒绝）并保留该字段，将其纳入 `effective_theme_hash`、`design_contract.json` 与 `list-assets` 输出，且确保模板几何 `tokens_hash` 不受主题 `brand_compliance` 变更影响。

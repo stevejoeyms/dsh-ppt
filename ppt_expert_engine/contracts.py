@@ -9,7 +9,7 @@ from typing import Any
 
 from .distill import load_registry, resolve_template_dir
 from .errors import EngineError
-from .preset_loader import list_presets, load_preset
+from .preset_loader import list_presets, load_preset, load_review_rules
 from .security import (
     atomic_write_json,
     canonical_sha256,
@@ -94,6 +94,7 @@ def freeze_contract(
     tokens = _verify_template_assets(template_alias, reg_entry, tdir)
 
     preset = load_preset(preset_id, override_path=override_path, allowed_roots=allowed)
+    rules_bundle = load_review_rules()
 
     active_theme_id = theme_id or tokens.get("default_theme", "corp-navy")
     theme_res = load_and_validate_theme(active_theme_id, allowed_roots=allowed)
@@ -117,6 +118,8 @@ def freeze_contract(
         "profile": preset["profile"],
         "patterns": preset["patterns"],
         "charts": preset["charts"],
+        "review_rules": rules_bundle["review_rules"],
+        "review_rules_hash": rules_bundle["review_rules_hash"],
         "canvas": tokens["canvas"],
         "grid": tokens["grid"],
         "zones_6": tokens["zones_6"],
@@ -151,4 +154,5 @@ def freeze_contract(
         "effective_theme_hash": effective_theme_hash,
         "base_preset_hash": preset["base_preset_hash"],
         "effective_preset_hash": preset["effective_preset_hash"],
+        "review_rules_hash": rules_bundle["review_rules_hash"],
     }

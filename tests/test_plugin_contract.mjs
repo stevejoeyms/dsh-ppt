@@ -266,3 +266,69 @@ test("8. ppt_expert_exec allows save-review-report and render-preview and reject
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }
 });
+
+test("9. V3 plugin contract: ALLOWED_COMMANDS, <=250 LOC, 3-way SKILL.md parity, and get-run-state fail-closed on corrupt .review JSON", async () => {
+  assert.ok(plugin.ALLOWED_COMMANDS.includes("delivery-gate"));
+  assert.ok(plugin.ALLOWED_COMMANDS.includes("rollback-review-patch"));
+
+  const indexPath = path.join(repoRoot, "plugins", "ppt-expert", "index.js");
+  const lines = fs.readFileSync(indexPath, "utf8").split(/\r?\n/);
+  assert.ok(lines.length <= 250, `Expected index.js <= 250 lines, got ${lines.length}`);
+
+  const dshSkill = fs.readFileSync(path.join(repoRoot, ".dsh", "skills", "ppt-expert", "SKILL.md"));
+  const pluginSkill = fs.readFileSync(path.join(repoRoot, "plugins", "ppt-expert", "skills", "ppt-expert", "SKILL.md"));
+  const homeSkillPath = path.join(os.homedir(), ".dsh", "skills", "ppt-expert", "SKILL.md");
+  assert.ok(fs.existsSync(homeSkillPath), `Expected user-level SKILL.md at ${homeSkillPath}`);
+  const homeSkill = fs.readFileSync(homeSkillPath);
+  assert.equal(Buffer.compare(dshSkill, pluginSkill), 0, "Expected byte-parity between .dsh and plugin SKILL.md");
+  assert.equal(Buffer.compare(dshSkill, homeSkill), 0, "Expected byte-parity between .dsh and ~/.dsh SKILL.md");
+
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "ppt-expert-v3-"));
+  try {
+    const registered = [];
+    plugin.apply(
+      { tools: { register: t => registered.push(t) } },
+      { workspaceRoot: tmpWs }
+    );
+    const tool = registered[0];
+
+    const initRes = await tool.execute({
+      command: "init-run",
+      args: ["--workspace", tmpWs, "--run-id", "plugin_v3_run"],
+      workspaceRoot: tmpWs,
+    });
+    assert.equal(initRes.ok, true, `init-run failed: ${JSON.stringify(initRes)}`);
+
+    const gateRes = await tool.execute({
+      command: "delivery-gate",
+      args: ["--workspace", tmpWs, "--run-id", "plugin_v3_run"],
+      workspaceRoot: tmpWs,
+    });
+    assert.equal(gateRes.ok, false);
+    assert.equal(gateRes.delivery_decision, "UNVERIFIED");
+    assert.equal(gateRes.evidence_milestone, "BUILD_READY");
+
+    const rbRes = await tool.execute({
+      command: "rollback-review-patch",
+      args: ["--workspace", tmpWs, "--run-id", "plugin_v3_run"],
+      workspaceRoot: tmpWs,
+    });
+    assert.equal(rbRes.ok, false);
+    assert.equal(rbRes.error_code, "STALE_PATCH_SNAPSHOT");
+
+    const reviewsDir = path.join(tmpWs, ".ppt-expert", "runs", "plugin_v3_run", ".review", "reviews");
+    fs.mkdirSync(reviewsDir, { recursive: true });
+    fs.writeFileSync(path.join(reviewsDir, "round_001.json"), "{corrupt_review_json", "utf8");
+
+    const stateRes = await tool.execute({
+      command: "get-run-state",
+      args: ["--workspace", tmpWs, "--run-id", "plugin_v3_run"],
+      workspaceRoot: tmpWs,
+    });
+    assert.equal(stateRes.ok, false);
+    assert.equal(stateRes.error_code, "INVALID_REVIEW_REPORT");
+    assert.ok(!JSON.stringify(stateRes).includes("Traceback"), "Expected no Python traceback in EngineError");
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});

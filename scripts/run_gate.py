@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-REQUIRED_SCENARIOS = [f"AC-{i:02d}" for i in range(1, 21)]
+REQUIRED_SCENARIOS = [f"AC-{i:02d}" for i in range(1, 26)]
 REQUIRED_GATE_STEPS = (
     "vendor_attribution_guard",
     "python_unittest",
@@ -41,6 +41,11 @@ SCENARIO_EVIDENCE_MAP = {
     "AC-18": "tests/test_qa_patch_e2e.py::TestQaPatchE2E::test_11_blind_review_adoption_table_and_evidence_chain",
     "AC-19": "tests/test_qa_patch_e2e.py::TestQaPatchE2E::test_12_roundtrip_receipt_atomic_qa_sorting_and_render_preview",
     "AC-20": "tests/test_qa_patch_e2e.py::TestQaPatchE2E::test_13_archive_check_payload_ascii_skill_parity_and_step_rejections",
+    "AC-21": "tests/test_qa_patch_e2e.py::TestQaPatchE2E::test_14_render_preview_required_timeout_cjk_and_diff",
+    "AC-22": "tests/test_qa_patch_e2e.py::TestQaPatchE2E::test_16_readonly_delivery_gate_matrix_and_zero_write",
+    "AC-23": "tests/test_qa_patch_e2e.py::TestQaPatchE2E::test_17_finding_bound_patch_rejections_and_dual_lane_rollforward_rollback",
+    "AC-24": "tests/test_qa_patch_e2e.py::TestQaPatchE2E::test_15_strict_review_evidence_carry_forward_and_oscillation",
+    "AC-25": "tests/test_plugin_contract.mjs::9. V3 plugin contract: ALLOWED_COMMANDS, <=250 LOC, 3-way SKILL.md parity, and get-run-state fail-closed on corrupt .review JSON",
 }
 
 
@@ -179,7 +184,10 @@ def main(argv: list[str] | None = None) -> int:
         scenario_evidence[sc] = {
             "status": scenarios[sc],
             "test": tref,
-            "step_status": step_map.get("node_plugin_contract" if sc == "AC-14" else "python_unittest", "UNKNOWN"),
+            "step_status": step_map.get(
+                "node_plugin_contract" if tref.startswith("tests/test_plugin_contract.mjs::") else "python_unittest",
+                "UNKNOWN",
+            ),
         }
 
     all_ok = all(s["returncode"] == 0 for s in steps) and all(v == "PASS" for v in scenarios.values())

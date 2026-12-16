@@ -88,6 +88,11 @@ def canonical_sha256(obj: Any) -> str:
     return hashlib.sha256(canonical_json(obj).encode("utf-8")).hexdigest()
 
 
+def file_sha256(path: Path) -> str:
+    """Compute hex SHA-256 digest of a file's raw bytes."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def atomic_write_bytes(target: Path, data: bytes) -> None:
     """Write bytes atomically via same-directory temp file + fsync + os.replace."""
     target.parent.mkdir(parents=True, exist_ok=True)

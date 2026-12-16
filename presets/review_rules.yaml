@@ -1,0 +1,91 @@
+version: "1.0"
+rule_pack: "default"
+
+# 6 项一票否决硬门控（G1–G6）
+fatal_gates:
+  - id: G1
+    name: "事实与勾稽错误"
+    description: "跨页数字矛盾、分项之和不等于总数且无四舍五入说明、增长率算错。"
+  - id: G2
+    name: "视觉失真误导"
+    description: "柱/条/面积图截断零基线、同页同类指标比例尺不一、双轴拼凑虚假相关。"
+  - id: G3
+    name: "无源主张与过度外推"
+    description: "核心决策数据缺失来源/时间/单位，或标题显著超出证据支撑。"
+  - id: G4
+    name: "自相矛盾或目标缺失"
+    description: "正文数据推翻标题主张；决策类缺少明确选项/建议/待决事项。"
+  - id: G5
+    name: "隐瞒关键边界与风险"
+    description: "省略重大前置依赖、限制或核心风险。"
+  - id: G6
+    name: "媒介错配与卫生越界"
+    description: "现场宣讲放密字墙 / 异步发空洞词页；未清理占位符或未脱敏内容。"
+
+# 5 遍快扫（Five Passes）
+five_passes:
+  - id: pass_1_headline_readthrough
+    name: "纯标题通读"
+    description: "仅凭各页标题即可贯通完整 Storyline。"
+  - id: pass_2_title_masked_penetration
+    name: "遮标题穿透"
+    description: "遮住标题仅看正文与图表，仍能推出核心主张。"
+  - id: pass_3_data_tie_out_audit
+    name: "数据勾稽审计"
+    description: "全册数字 Tie-out 一致、单位/口径/时间基准无冲突。"
+  - id: pass_4_three_sec_squint_grayscale
+    name: "3 秒扫视/眯眼/黑白灰度三联测"
+    description: "视觉层级清晰、黑白灰度零丢失、WCAG 2.2 对比度达标。"
+  - id: pass_5_pdf_flip_6zone_stability
+    name: "PDF 快翻 6 区零跳动检查"
+    description: "跨页标题区/页眉页脚/锚点零跳动、无裁切或遮挡。"
+
+categories:
+  - language
+  - logic
+  - fact
+  - layout
+  - visual_hierarchy
+  - accessibility
+  - brand_compliance
+
+severities:
+  - fatal
+  - high
+  - medium
+  - low
+
+decisions:
+  - accept
+  - reject
+  - needs_user
+
+statuses:
+  - open
+  - accepted
+  - patched
+  - resolved
+  - regressed
+  - waived
+  - needs_user
+  - rejected
+
+max_soft_findings_per_round: 2
+
+cross_platform_targets:
+  targets:
+    - windows_powerpoint
+    - mac_powerpoint
+    - wps
+  statuses:
+    - PASS
+    - FAIL
+    - NOT_RUN
+
+check_statuses:
+  - PASS
+  - FAIL
+  - UNKNOWN
+  - NOT_RUN
+  - NEEDS_USER
+  - NOT_APPLICABLE

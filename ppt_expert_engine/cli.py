@@ -10,9 +10,10 @@ from typing import Any, Sequence
 
 from .compiler import build_pptx
 from .contracts import freeze_contract, list_assets
+from .delivery import evaluate_delivery_gate
 from .distill import distill_template
 from .errors import EngineError
-from .patcher import apply_review_patch, unpack_roundtrip
+from .patcher import apply_review_patch, rollback_review_patch, unpack_roundtrip
 from .qa_lint import lint_post_pptx, lint_pre_svgs, run_qa_gate
 from .render_preview import render_pptx_preview
 from .security import project_root, resolve_contained_path
@@ -63,6 +64,26 @@ def _resolve_workspace(raw_ws: str | None, host_ws: str | None) -> Path:
             return cand
         return host_resolved
     return Path(raw_ws or ".").resolve()
+
+
+def _parse_finding_ids(raw: list[str] | None) -> list[str] | None:
+    if not raw:
+        return None
+    if len(raw) == 1 and raw[0].lstrip().startswith("["):
+        try:
+            parsed = json.loads(raw[0])
+        except json.JSONDecodeError as exc:
+            raise EngineError("INVALID_JSON", f"Malformed --finding-ids JSON: {exc}") from exc
+        if not isinstance(parsed, list) or any(not isinstance(x, str) or not x.strip() for x in parsed):
+            raise EngineError("INVALID_ARGUMENTS", "--finding-ids JSON must be a list of non-empty strings.")
+        return [x.strip() for x in parsed]
+    ids: list[str] = []
+    for tok in raw:
+        for part in tok.split(","):
+            s = part.strip()
+            if s:
+                ids.append(s)
+    return ids or None
 
 
 class _JsonArgumentParser(argparse.ArgumentParser):
@@ -152,16 +173,34 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--mode", default="svg_patch", choices=["svg_patch", "roundtrip_patch"])
     ap.add_argument("--source-pptx", default=None)
     ap.add_argument("--op-id", default=None)
+    ap.add_argument("--finding-ids", nargs="+", default=None, help="Accepted finding IDs (comma-separated, space-separated, or JSON list)")
+    ap.add_argument("--base-export-sha256", default=None)
+    ap.add_argument("--origin", default="legacy", choices=["legacy", "finding_bound", "user_requested"])
+
+    rb = sub.add_parser("rollback-review-patch", help="Roll forward a new revision restoring stack-top patch snapshot")
+    rb.add_argument("--workspace", required=True)
+    rb.add_argument("--run-id", required=True)
+    rb.add_argument("--patch-id", default=None)
 
     sr = sub.add_parser("save-review-report", help="Persist blind review Adoption Table into review_report.json")
     sr.add_argument("--workspace", required=True)
     sr.add_argument("--run-id", required=True)
     sr.add_argument("--report-json", required=True, help="Path to review report JSON or inline JSON")
+    sr.add_argument("--strict", action="store_true", help="Enforce V2 strict evidence, gate/pass checks, and round archiving")
 
-    rp = sub.add_parser("render-preview", help="Optional post-PPTX PNG preview renderer (SKIPPED_NO_RENDERER if unavailable)")
+    rp = sub.add_parser("render-preview", help="Post-PPTX PNG preview renderer (SKIPPED_NO_RENDERER unless --required)")
     rp.add_argument("--workspace", required=True)
-    rp.add_argument("--pptx", required=True, help="Path to compiled .pptx inside workspace")
+    rp.add_argument("--pptx", default=None, help="Path to compiled .pptx inside workspace (optional if --run-id is given)")
     rp.add_argument("--output-dir", default=None)
+    rp.add_argument("--run-id", default=None)
+    rp.add_argument("--required", action="store_true")
+    rp.add_argument("--contact-sheet", action="store_true")
+    rp.add_argument("--backend", default="auto")
+
+    dg = sub.add_parser("delivery-gate", help="Pure read-only delivery readiness evaluator")
+    dg.add_argument("--workspace", required=True)
+    dg.add_argument("--run-id", required=True)
+    dg.add_argument("--require-cross-platform", action="store_true")
 
     return parser
 
@@ -270,14 +309,36 @@ def main(argv: Sequence[str] | None = None) -> int:
                 caller_op_id=args.op_id,
                 mode=args.mode,
                 source_pptx=args.source_pptx,
+                finding_ids=_parse_finding_ids(args.finding_ids),
+                base_export_sha256=args.base_export_sha256,
+                origin=args.origin,
             )
+        elif args.command == "rollback-review-patch":
+            ws = _resolve_workspace(args.workspace, host_ws)
+            res = rollback_review_patch(ws, args.run_id, patch_id=args.patch_id)
         elif args.command == "save-review-report":
             ws = _resolve_workspace(args.workspace, host_ws)
             rep_obj = _read_json_arg(args.report_json, [ws, eng_root])
-            res = save_review_report(ws, args.run_id, rep_obj)
+            res = save_review_report(ws, args.run_id, rep_obj, strict=args.strict)
         elif args.command == "render-preview":
             ws = _resolve_workspace(args.workspace, host_ws)
-            res = render_pptx_preview(args.pptx, ws, output_dir=args.output_dir)
+            res = render_pptx_preview(
+                args.pptx,
+                ws,
+                output_dir=args.output_dir,
+                run_id=args.run_id,
+                required=args.required,
+                contact_sheet=args.contact_sheet,
+                backend=args.backend,
+            )
+        elif args.command == "delivery-gate":
+            ws = _resolve_workspace(args.workspace, host_ws)
+            res = evaluate_delivery_gate(
+                ws,
+                args.run_id,
+                require_isolated=True,
+                require_cross_platform=args.require_cross_platform,
+            )
         else:
             raise EngineError("UNKNOWN_COMMAND", f"Unknown command: {args.command}")
         print(json.dumps(res, ensure_ascii=False, indent=2, allow_nan=False))

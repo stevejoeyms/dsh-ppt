@@ -25,7 +25,7 @@ from .vendor import run_ppt_master_script, verify_vendor_integrity
 from .workflow import (
     canonical_plan_sha256,
     file_sha256,
-    invalidate_build_state,
+    invalidate_downstream_artifacts,
     load_run_state,
     require_confirmed_plan,
     resolve_active_slides,
@@ -342,8 +342,7 @@ def build_pptx(
                 "actual_native_counts": native_counts,
                 "stale": False,
             }
-            atomic_write_json(rdir / "build_manifest.json", manifest)
-            invalidate_build_state(rdir, state)
+            invalidate_downstream_artifacts(rdir, state, from_stage="build")
             atomic_write_json(rdir / "build_manifest.json", manifest)
             state["stage"] = "built"
             state["export_pptx"] = str(dest_pptx)

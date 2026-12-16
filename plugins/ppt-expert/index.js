@@ -30,8 +30,10 @@ export const ALLOWED_COMMANDS = [
   "qa-gate",
   "unpack-roundtrip",
   "apply-review-patch",
+  "rollback-review-patch",
   "save-review-report",
   "render-preview",
+  "delivery-gate",
 ];
 
 export const name = "ppt-expert";
@@ -84,7 +86,7 @@ function stderrTail(error, limit = 600) {
 
 async function preflightPython(pythonBin, env = process.env) {
   try {
-    await run(pythonBin, ["-c", "import defusedxml, yaml, pptx, ppt_expert_engine"], {
+    await run(pythonBin, ["-c", "import defusedxml, yaml, pptx, PIL, ppt_expert_engine"], {
       shell: false,
       windowsHide: true,
       timeout: 8000,
@@ -126,7 +128,7 @@ export async function runEngineCli({ pythonBin, workspaceRoot, hostWorkspace, co
     return {
       ok: false,
       error_code: "HOST_EXEC_FAILED",
-      message: "No Python runtime with defusedxml, PyYAML, python-pptx, and ppt_expert_engine is available.",
+      message: "No Python runtime with defusedxml, PyYAML, python-pptx, Pillow, and ppt_expert_engine is available.",
     };
   }
   const rawAuth = path.resolve(hostWorkspace || workspaceRoot || process.cwd());
@@ -147,6 +149,7 @@ export async function runEngineCli({ pythonBin, workspaceRoot, hostWorkspace, co
       cwd,
       windowsHide: true,
       maxBuffer: 4 * 1024 * 1024,
+      timeout: 180_000,
       env: buildRuntimeEnv(),
     });
     return JSON.parse(res.stdout);

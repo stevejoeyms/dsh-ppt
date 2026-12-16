@@ -156,3 +156,17 @@ def load_preset(
         "base_preset_hash": base_preset_hash,
         "effective_preset_hash": effective_preset_hash,
     }
+
+
+def load_review_rules() -> dict[str, Any]:
+    """Load SSOT review rules from presets/review_rules.yaml with canonical digest."""
+    rules_path = _presets_dir() / "review_rules.yaml"
+    if not rules_path.is_file():
+        raise EngineError("REVIEW_RULES_MISSING", f"Missing SSOT review_rules.yaml at {rules_path}")
+    raw = yaml.safe_load(rules_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise EngineError("INVALID_REVIEW_RULES", "review_rules.yaml must be a YAML mapping.")
+    return {
+        "review_rules": raw,
+        "review_rules_hash": canonical_sha256(raw),
+    }

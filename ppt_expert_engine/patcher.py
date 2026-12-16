@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from .compiler import (
     verify_compiled_native_objects,
 )
 from .errors import EngineError
+from .preset_loader import load_review_rules
 from .qa_lint import lint_post_pptx, lint_pre_svgs, run_qa_gate
 from .security import (
     atomic_write_bytes,
@@ -43,6 +45,10 @@ from .workflow import (
     slide_svg_sort_key,
     verify_contract_integrity,
 )
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _sha256_file(p: Path) -> str:
@@ -104,6 +110,263 @@ def unpack_roundtrip(
         }
 
 
+def _load_strict_json(path: Path, code: str, label: str) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise EngineError(code, f"Corrupt or unreadable {label} at {path.name}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise EngineError(code, f"{label} at {path.name} must be a JSON object.")
+    return data
+
+
+def _validate_patch_binding(
+    rdir: Path,
+    state: dict[str, Any],
+    plan_doc: dict[str, Any],
+    target_patches: list[dict[str, Any]],
+    *,
+    mode: str,
+    finding_ids: list[str] | None,
+    base_export_sha256: str | None,
+    origin: str,
+) -> list[dict[str, Any]]:
+    if origin not in {"legacy", "finding_bound", "user_requested"}:
+        raise EngineError("INVALID_PATCH_REQUEST", f"Unsupported patch origin: {origin!r}")
+
+    if finding_ids is None and base_export_sha256 is None and origin == "legacy":
+        return []
+
+    bm_path = rdir / "build_manifest.json"
+    manifest: dict[str, Any] | None = None
+    if bm_path.is_file():
+        manifest = _load_strict_json(bm_path, "STALE_EXPORT_HASH", "build_manifest.json")
+
+    if base_export_sha256 is not None:
+        if (
+            manifest is None
+            or manifest.get("stale") is True
+            or manifest.get("export_sha256") != base_export_sha256
+        ):
+            raise EngineError(
+                "STALE_EXPORT_HASH",
+                "base_export_sha256 does not match active build_manifest.json.",
+                {"provided": base_export_sha256, "actual": manifest.get("export_sha256") if manifest else None},
+            )
+
+    if origin == "user_requested":
+        return []
+
+    if not isinstance(finding_ids, list) or not finding_ids or any(not isinstance(f, str) or not f.strip() for f in finding_ids):
+        raise EngineError("INVALID_PATCH_REQUEST", "finding_ids must be a non-empty list of finding IDs.")
+
+    if manifest is None or manifest.get("stale") is True:
+        raise EngineError("STALE_BUILD_ARTIFACT", "build_manifest.json is missing or stale for finding-bound patch.")
+    export_sha = str(manifest.get("export_sha256") or "")
+    rev = int(state.get("revision", 1))
+
+    rr_path = rdir / "render_report.json"
+    rev_path = rdir / "review_report.json"
+    if not rr_path.is_file() or not rev_path.is_file():
+        raise EngineError("INVALID_PATCH_REQUEST", "Finding-bound patch requires render_report.json and review_report.json.")
+    render_rep = _load_strict_json(rr_path, "INVALID_RENDER_REPORT", "render_report.json")
+    review_rep = _load_strict_json(rev_path, "INVALID_REVIEW_REPORT", "review_report.json")
+
+    if (
+        render_rep.get("status") != "RENDERED"
+        or render_rep.get("delivery_eligible") is not True
+        or render_rep.get("export_sha256") != export_sha
+        or int(render_rep.get("revision", -1)) != rev
+    ):
+        raise EngineError("STALE_RENDER_REPORT", "render_report.json is stale or not RENDERED for current build.")
+    if (
+        review_rep.get("delivery_eligible") is not True
+        or review_rep.get("export_sha256") != export_sha
+        or review_rep.get("render_sha256") != render_rep.get("render_sha256")
+        or int(review_rep.get("revision", -1)) != rev
+    ):
+        raise EngineError("STALE_REVIEW_REPORT", "review_report.json is stale or not delivery_eligible for current render.")
+
+    by_id = {
+        str(f.get("finding_id")): f
+        for f in review_rep.get("findings", [])
+        if isinstance(f, dict) and f.get("finding_id")
+    }
+    selected: list[dict[str, Any]] = []
+    for fid in finding_ids:
+        f_obj = by_id.get(fid)
+        if f_obj is None:
+            raise EngineError("UNKNOWN_FINDING_ID", f"Finding '{fid}' not found in active review_report.json.")
+        if f_obj.get("page_id") == "deck" or f_obj.get("scope") == "deck_wide":
+            raise EngineError(
+                "DECK_WIDE_REQUIRES_REPLAN",
+                f"Finding '{fid}' is deck-wide; return to save-plan -> confirm-plan.",
+            )
+        if f_obj.get("decision") != "accept":
+            raise EngineError(
+                "INVALID_PATCH_REQUEST",
+                f"Finding '{fid}' has decision={f_obj.get('decision')!r}; only decision='accept' can be patched.",
+            )
+        selected.append(f_obj)
+
+    max_soft = int(load_review_rules()["review_rules"].get("max_soft_findings_per_round", 2))
+    soft_count = sum(1 for f in selected if f.get("severity") in {"medium", "low"})
+    if soft_count > max_soft:
+        raise EngineError(
+            "SOFT_FINDING_CAP_EXCEEDED",
+            f"Selected {soft_count} medium/low findings, exceeding max_soft_findings_per_round={max_soft}.",
+        )
+
+    finding_pages = {str(f["page_id"]) for f in selected}
+    target_pages: set[str] = set()
+    if mode == "svg_patch":
+        for item in target_patches:
+            if isinstance(item, dict) and item.get("slide_id"):
+                target_pages.add(str(item["slide_id"]))
+    elif mode == "roundtrip_patch":
+        ordered_plan = sorted(
+            plan_doc.get("slides", []),
+            key=lambda s: (s.get("seq", 10**9), slide_svg_sort_key(Path(str(s["slide_id"])))),
+        )
+        for item in target_patches:
+            if isinstance(item, dict) and "slide_number" in item:
+                snum = int(item["slide_number"])
+                if 1 <= snum <= len(ordered_plan):
+                    target_pages.add(str(ordered_plan[snum - 1]["slide_id"]))
+    if finding_pages != target_pages:
+        raise EngineError(
+            "INVALID_PATCH_REQUEST",
+            f"finding_ids pages {sorted(finding_pages)} do not match target_patches pages {sorted(target_pages)}.",
+        )
+    return selected
+
+
+def _capture_patch_snapshot(
+    rdir: Path,
+    state: dict[str, Any],
+    patch_id: str,
+    run_id: str,
+    slide_files: list[tuple[str, Path, Path | None]],
+) -> dict[str, Any]:
+    """Capture pre-patch immutable snapshot under .review/patches/<patch_id>/snapshot/."""
+    patch_dir = rdir / ".review" / "patches" / patch_id
+    snap_dir = patch_dir / "snapshot"
+    slides_dir = snap_dir / "slides"
+    slides_dir.mkdir(parents=True, exist_ok=True)
+
+    atomic_write_text(snap_dir / "run_state.json", (rdir / "run_state.json").read_text(encoding="utf-8"))
+    for fname in ("build_manifest.json", "qa_report.json", "review_patch_request.json"):
+        fpath = rdir / fname
+        if fpath.is_file():
+            atomic_write_text(snap_dir / fname, fpath.read_text(encoding="utf-8"))
+
+    pre_export_raw = state.get("export_pptx") or str(rdir / "exports" / f"{run_id}.pptx")
+    pre_export_path = Path(pre_export_raw)
+    pre_export_sha: str | None = None
+    if pre_export_path.is_file():
+        exp_bytes = pre_export_path.read_bytes()
+        pre_export_sha = hashlib.sha256(exp_bytes).hexdigest()
+        atomic_write_bytes(snap_dir / "export.pptx", exp_bytes)
+
+    for label, svg_p, meta_p in slide_files:
+        if svg_p.is_file():
+            atomic_write_text(slides_dir / f"{label}.svg", svg_p.read_text(encoding="utf-8"))
+        if meta_p is not None and meta_p.is_file():
+            atomic_write_text(slides_dir / f"{label}.meta.json", meta_p.read_text(encoding="utf-8"))
+
+    return {
+        "patch_dir": patch_dir,
+        "pre_revision": int(state.get("revision", 1)),
+        "pre_authoritative_mode": state.get("authoritative_mode", "svg_authored"),
+        "pre_active_roundtrip_dir": state.get("active_roundtrip_dir"),
+        "pre_export_pptx": str(pre_export_path) if pre_export_sha else None,
+        "pre_export_sha256": pre_export_sha,
+    }
+
+
+def _restore_metadata_backups(
+    rdir: Path,
+    state_backup: str,
+    bm_path: Path,
+    bm_backup: str | None,
+    qa_path: Path,
+    qa_backup: str | None,
+    rpr_path: Path,
+    rpr_backup: str | None,
+    *,
+    export_path: Path | None = None,
+    export_backup: bytes | None = None,
+) -> None:
+    first_err: BaseException | None = None
+
+    def _restore_bytes(path: Path, bak: bytes | None) -> None:
+        nonlocal first_err
+        try:
+            if bak is not None:
+                atomic_write_bytes(path, bak)
+            else:
+                path.unlink(missing_ok=True)
+        except Exception as exc:
+            if first_err is None:
+                first_err = exc
+
+    def _restore_text(path: Path, bak: str | None) -> None:
+        nonlocal first_err
+        try:
+            if bak is not None:
+                atomic_write_text(path, bak)
+            else:
+                path.unlink(missing_ok=True)
+        except Exception as exc:
+            if first_err is None:
+                first_err = exc
+
+    if export_path is not None:
+        _restore_bytes(export_path, export_backup)
+    _restore_text(rdir / "run_state.json", state_backup)
+    for path, bak in ((bm_path, bm_backup), (qa_path, qa_backup), (rpr_path, rpr_backup)):
+        _restore_text(path, bak)
+
+    if first_err is not None:
+        raise first_err
+
+
+def _write_patch_receipt(
+    snap_info: dict[str, Any],
+    *,
+    patch_id: str,
+    run_id: str,
+    mode: str,
+    origin: str,
+    finding_ids: list[str] | None,
+    rework_round: int,
+    new_revision: int,
+    new_export_sha256: str,
+    patched_slides: list[str],
+) -> dict[str, Any]:
+    receipt = {
+        "schema_version": "2.0",
+        "patch_id": patch_id,
+        "run_id": run_id,
+        "mode": mode,
+        "origin": origin,
+        "finding_ids": list(finding_ids or []),
+        "rework_round": rework_round,
+        "base_revision": snap_info["pre_revision"],
+        "new_revision": new_revision,
+        "base_export_sha256": snap_info["pre_export_sha256"],
+        "new_export_sha256": new_export_sha256,
+        "patched_slides": patched_slides,
+        "pre_authoritative_mode": snap_info["pre_authoritative_mode"],
+        "pre_active_roundtrip_dir": snap_info["pre_active_roundtrip_dir"],
+        "pre_export_pptx": snap_info["pre_export_pptx"],
+        "rolled_back": False,
+        "created_at": _utc_now(),
+    }
+    atomic_write_json(snap_info["patch_dir"] / "receipt.json", receipt)
+    return receipt
+
+
 def apply_review_patch(
     workspace_root: str | Path,
     run_id: str,
@@ -111,8 +374,11 @@ def apply_review_patch(
     caller_op_id: str | None = None,
     mode: str = "svg_patch",
     source_pptx: str | Path | None = None,
+    finding_ids: list[str] | None = None,
+    base_export_sha256: str | None = None,
+    origin: str = "legacy",
 ) -> dict[str, Any]:
-    """Apply targeted slide patches with non-target SHA-256 locking and effective rework cap."""
+    """Apply targeted slide patches with non-target SHA-256 locking, finding binding, and snapshot receipt."""
     rdir = run_dir_for(workspace_root, run_id)
     with run_lock(rdir):
         state = load_run_state(rdir)
@@ -157,6 +423,9 @@ def apply_review_patch(
             "patch_content_hashes": patch_content_hashes,
             "source_pptx": str(source_pptx) if source_pptx else None,
             "source_pptx_sha256": src_sha,
+            "finding_ids": finding_ids,
+            "base_export_sha256": base_export_sha256,
+            "origin": origin,
         }
         cached = _check_idempotency(state, "apply-review-patch", caller_op_id, req_payload)
         if cached is not None:
@@ -182,6 +451,17 @@ def apply_review_patch(
 
         if not isinstance(target_patches, list) or not target_patches:
             raise EngineError("INVALID_PATCH_REQUEST", "target_patches must be a non-empty list.")
+
+        _validate_patch_binding(
+            rdir,
+            state,
+            plan_doc,
+            target_patches,
+            mode=mode,
+            finding_ids=finding_ids,
+            base_export_sha256=base_export_sha256,
+            origin=origin,
+        )
 
         if mode == "svg_patch":
             if state.get("authoritative_mode") == "pptx_roundtrip":
@@ -229,9 +509,18 @@ def apply_review_patch(
             bm_backup = bm_path.read_text(encoding="utf-8") if bm_path.exists() else None
             qa_path = rdir / "qa_report.json"
             qa_backup = qa_path.read_text(encoding="utf-8") if qa_path.exists() else None
+            rpr_path = rdir / "review_patch_request.json"
+            rpr_backup = rpr_path.read_text(encoding="utf-8") if rpr_path.exists() else None
             prev_export_raw = state.get("export_pptx") or str(rdir / "exports" / f"{run_id}.pptx")
             prev_export_path = Path(prev_export_raw)
             prev_export_bytes = prev_export_path.read_bytes() if prev_export_path.is_file() else None
+
+            patch_id = f"p{next_round:03d}_rev{int(state.get('revision', 1)) + 1:03d}_{uuid.uuid4().hex[:6]}"
+            slide_snap_files = [
+                (sid, rdir / "pages" / sid / "slide.svg", rdir / "pages" / sid / "meta.json")
+                for sid in sorted(target_ids)
+            ]
+            snap_info = _capture_patch_snapshot(rdir, state, patch_id, run_id, slide_snap_files)
 
             try:
                 for sid, txt in patch_contents.items():
@@ -260,6 +549,49 @@ def apply_review_patch(
                 if not post_res["ok"]:
                     raise EngineError("POST_GATE_FAILED", "Patched PPTX failed post-lint.", post_res)
                 run_qa_gate(workspace_root, run_id)
+
+                state = load_run_state(rdir)
+                state["rework_round"] = next_round
+                state["stage"] = "rework_applied"
+                new_rev = int(state.get("revision", 1))
+                _write_patch_receipt(
+                    snap_info,
+                    patch_id=patch_id,
+                    run_id=run_id,
+                    mode=mode,
+                    origin=origin,
+                    finding_ids=finding_ids,
+                    rework_round=next_round,
+                    new_revision=new_rev,
+                    new_export_sha256=build_res["export_sha256"],
+                    patched_slides=sorted(target_ids),
+                )
+                state["last_patch_id"] = patch_id
+                state.setdefault("patch_history", []).append(
+                    {
+                        "patch_id": patch_id,
+                        "revision": new_rev,
+                        "export_sha256": build_res["export_sha256"],
+                        "rework_round": next_round,
+                        "rolled_back": False,
+                    }
+                )
+                result = {
+                    "ok": True,
+                    "mode": mode,
+                    "run_id": run_id,
+                    "patch_id": patch_id,
+                    "revision": new_rev,
+                    "rework_round": next_round,
+                    "patched_slides": sorted(target_ids),
+                    "locked_slides": sorted(non_target_hashes.keys()),
+                    "output_pptx": build_res["output_pptx"],
+                    "export_sha256": build_res["export_sha256"],
+                }
+                atomic_write_json(rpr_path, {**req_payload, "result": result, "status": "applied"})
+                _record_idempotency(state, "apply-review-patch", caller_op_id, req_payload, result)
+                save_run_state(rdir, state)
+                return result
             except Exception:
                 for sid in target_ids:
                     pdir = rdir / "pages" / sid
@@ -273,37 +605,22 @@ def apply_review_patch(
                         atomic_write_text(pdir / "meta.json", mbak.read_text(encoding="utf-8"))
                     else:
                         (pdir / "meta.json").unlink(missing_ok=True)
-                if prev_export_bytes is not None:
-                    atomic_write_bytes(prev_export_path, prev_export_bytes)
-                else:
-                    prev_export_path.unlink(missing_ok=True)
-                atomic_write_text(rdir / "run_state.json", state_backup)
-                if bm_backup is not None:
-                    atomic_write_text(bm_path, bm_backup)
-                else:
-                    bm_path.unlink(missing_ok=True)
-                if qa_backup is not None:
-                    atomic_write_text(qa_path, qa_backup)
-                else:
-                    qa_path.unlink(missing_ok=True)
+                try:
+                    _restore_metadata_backups(
+                        rdir,
+                        state_backup,
+                        bm_path,
+                        bm_backup,
+                        qa_path,
+                        qa_backup,
+                        rpr_path,
+                        rpr_backup,
+                        export_path=prev_export_path,
+                        export_backup=prev_export_bytes,
+                    )
+                finally:
+                    shutil.rmtree(snap_info["patch_dir"], ignore_errors=True)
                 raise
-
-            state = load_run_state(rdir)
-            state["rework_round"] = next_round
-            state["stage"] = "rework_applied"
-            result = {
-                "ok": True,
-                "mode": mode,
-                "run_id": run_id,
-                "rework_round": next_round,
-                "patched_slides": sorted(target_ids),
-                "locked_slides": sorted(non_target_hashes.keys()),
-                "output_pptx": build_res["output_pptx"],
-            }
-            atomic_write_json(rdir / "review_patch_request.json", {**req_payload, "result": result, "status": "applied"})
-            _record_idempotency(state, "apply-review-patch", caller_op_id, req_payload, result)
-            save_run_state(rdir, state)
-            return result
 
         elif mode == "roundtrip_patch":
             if source_pptx:
@@ -332,13 +649,44 @@ def apply_review_patch(
                 raise EngineError("INVALID_PATCH_REQUEST", "roundtrip_patch requires source_pptx or existing export_pptx.")
             src_pptx_path = resolve_contained_path(raw_src, allowed)
             validate_pptx_archive(src_pptx_path, error_code="ROUNDTRIP_UNPACK_FAILED")
+            if source_pptx is not None and (
+                base_export_sha256 is not None or finding_ids is not None or origin == "finding_bound"
+            ):
+                expected_sha = base_export_sha256
+                if not expected_sha:
+                    bm_verify_path = rdir / "build_manifest.json"
+                    if not bm_verify_path.is_file():
+                        raise EngineError(
+                            "STALE_EXPORT_HASH",
+                            "Missing build_manifest.json for roundtrip source_pptx verification.",
+                        )
+                    bm_verify = _load_strict_json(bm_verify_path, "STALE_EXPORT_HASH", "build_manifest.json")
+                    expected_sha = bm_verify.get("export_sha256")
+                actual_src_sha = file_sha256(src_pptx_path)
+                if not expected_sha or actual_src_sha != expected_sha:
+                    raise EngineError(
+                        "STALE_EXPORT_HASH",
+                        "Explicit source_pptx does not match expected export SHA-256.",
+                        {"expected": expected_sha, "actual": actual_src_sha},
+                    )
             verify_vendor_integrity()
 
             next_round = current_round + 1
+            patch_id = f"p{next_round:03d}_rev{int(state.get('revision', 1)) + 1:03d}_{uuid.uuid4().hex[:6]}"
+            snap_info = _capture_patch_snapshot(rdir, state, patch_id, run_id, [])
             rt_ws = rdir / ".review" / f"roundtrip_{next_round}"
             if rt_ws.exists():
                 shutil.rmtree(rt_ws)
             rt_ws.mkdir(parents=True, exist_ok=True)
+            state_backup = (rdir / "run_state.json").read_text(encoding="utf-8")
+            bm_path = rdir / "build_manifest.json"
+            bm_backup = bm_path.read_text(encoding="utf-8") if bm_path.exists() else None
+            qa_path = rdir / "qa_report.json"
+            qa_backup = qa_path.read_text(encoding="utf-8") if qa_path.exists() else None
+            rpr_path = rdir / "review_patch_request.json"
+            rpr_backup = rpr_path.read_text(encoding="utf-8") if rpr_path.exists() else None
+            out_pptx = rdir / "exports" / f"{run_id}_patched_r{next_round}.pptx"
+            out_pptx_backup = out_pptx.read_bytes() if out_pptx.is_file() else None
 
             try:
                 unpack_proc = run_ppt_master_script(
@@ -497,10 +845,24 @@ def apply_review_patch(
                 atomic_write_json(rdir / "build_manifest.json", manifest)
                 atomic_write_json(rdir / "qa_report.json", qa_report)
 
+                _write_patch_receipt(
+                    snap_info,
+                    patch_id=patch_id,
+                    run_id=run_id,
+                    mode=mode,
+                    origin=origin,
+                    finding_ids=finding_ids,
+                    rework_round=next_round,
+                    new_revision=new_rev,
+                    new_export_sha256=export_sha,
+                    patched_slides=sorted(target_files),
+                )
                 result = {
                     "ok": True,
                     "mode": mode,
                     "run_id": run_id,
+                    "patch_id": patch_id,
+                    "revision": new_rev,
                     "rework_round": next_round,
                     "patched_slides": sorted(target_files),
                     "locked_slides": sorted(non_target_rt.keys()),
@@ -511,12 +873,164 @@ def apply_review_patch(
                 atomic_write_json(rdir / "review_patch_request.json", {**req_payload, "result": result, "status": "applied"})
                 cand_state["stage"] = "rework_applied"
                 cand_state["qa_passed"] = True
+                cand_state["last_patch_id"] = patch_id
+                cand_state.setdefault("patch_history", []).append(
+                    {
+                        "patch_id": patch_id,
+                        "revision": new_rev,
+                        "export_sha256": export_sha,
+                        "rework_round": next_round,
+                        "rolled_back": False,
+                    }
+                )
                 _record_idempotency(cand_state, "apply-review-patch", caller_op_id, req_payload, result)
                 save_run_state(rdir, cand_state)
                 return result
             except Exception:
-                shutil.rmtree(rt_ws, ignore_errors=True)
+                try:
+                    _restore_metadata_backups(
+                        rdir,
+                        state_backup,
+                        bm_path,
+                        bm_backup,
+                        qa_path,
+                        qa_backup,
+                        rpr_path,
+                        rpr_backup,
+                        export_path=out_pptx,
+                        export_backup=out_pptx_backup,
+                    )
+                finally:
+                    shutil.rmtree(rt_ws, ignore_errors=True)
+                    shutil.rmtree(snap_info["patch_dir"], ignore_errors=True)
                 raise
 
         else:
             raise EngineError("INVALID_PATCH_REQUEST", f"Unsupported patch mode: {mode}")
+
+
+def rollback_review_patch(
+    workspace_root: str | Path,
+    run_id: str,
+    patch_id: str | None = None,
+) -> dict[str, Any]:
+    """Roll forward a new revision restoring the stack-top patch snapshot without decrementing rework_round."""
+    rdir = run_dir_for(workspace_root, run_id)
+    with run_lock(rdir):
+        state = load_run_state(rdir)
+        verify_contract_integrity(rdir)
+
+        if state.get("stage") == "needs_human":
+            raise EngineError(
+                "REWORK_CAP_EXCEEDED",
+                "Run is in 'needs_human' state; rollback is blocked by circuit breaker.",
+            )
+
+        patches_dir = rdir / ".review" / "patches"
+        receipt_files = sorted(patches_dir.glob("*/receipt.json")) if patches_dir.is_dir() else []
+        if not receipt_files:
+            raise EngineError("STALE_PATCH_SNAPSHOT", "No patch snapshots exist for this run.")
+
+        receipts = [_load_strict_json(rf, "STALE_PATCH_SNAPSHOT", rf.name) for rf in receipt_files]
+        receipts.sort(key=lambda r: (int(r.get("new_revision", 0)), str(r.get("created_at", ""))))
+        top = receipts[-1]
+
+        if top.get("rolled_back") is True:
+            raise EngineError(
+                "STALE_PATCH_SNAPSHOT",
+                f"Stack-top patch '{top.get('patch_id')}' has already been rolled back.",
+            )
+        if patch_id is not None and patch_id != top.get("patch_id"):
+            raise EngineError(
+                "STALE_PATCH_SNAPSHOT",
+                f"Only stack-top patch '{top.get('patch_id')}' can be rolled back (requested {patch_id!r}).",
+            )
+
+        cur_rev = int(state.get("revision", 1))
+        if cur_rev != int(top.get("new_revision", -1)):
+            raise EngineError(
+                "STALE_PATCH_SNAPSHOT",
+                f"Run revision ({cur_rev}) has drifted from stack-top patch revision ({top.get('new_revision')}).",
+            )
+        bm_path = rdir / "build_manifest.json"
+        if not bm_path.is_file():
+            raise EngineError("STALE_PATCH_SNAPSHOT", "build_manifest.json is missing.")
+        cur_bm = _load_strict_json(bm_path, "STALE_PATCH_SNAPSHOT", "build_manifest.json")
+        if cur_bm.get("stale") is True or cur_bm.get("export_sha256") != top.get("new_export_sha256"):
+            raise EngineError(
+                "STALE_PATCH_SNAPSHOT",
+                "Active export_sha256 has drifted from stack-top patch; cannot roll back.",
+            )
+
+        top_id = str(top["patch_id"])
+        snap_dir = patches_dir / top_id / "snapshot"
+        snap_bm_path = snap_dir / "build_manifest.json"
+        snap_exp_path = snap_dir / "export.pptx"
+        if not snap_bm_path.is_file() or not snap_exp_path.is_file():
+            raise EngineError("STALE_PATCH_SNAPSHOT", f"Incomplete snapshot in {snap_dir}.")
+
+        pre_bm = _load_strict_json(snap_bm_path, "STALE_PATCH_SNAPSHOT", "snapshot/build_manifest.json")
+        pre_mode = str(top.get("pre_authoritative_mode") or pre_bm.get("authoritative_mode") or "svg_authored")
+        pre_rt_dir = top.get("pre_active_roundtrip_dir")
+        pre_export_str = str(top.get("pre_export_pptx") or pre_bm.get("export_path") or (rdir / "exports" / f"{run_id}.pptx"))
+        pre_export_dest = resolve_contained_path(pre_export_str, [rdir])
+
+        if pre_mode == "svg_authored":
+            slides_snap = snap_dir / "slides"
+            if slides_snap.is_dir():
+                for svg_file in sorted(slides_snap.glob("*.svg")):
+                    sid = svg_file.stem
+                    pdir = rdir / "pages" / sid
+                    pdir.mkdir(parents=True, exist_ok=True)
+                    atomic_write_text(pdir / "slide.svg", svg_file.read_text(encoding="utf-8"))
+                    meta_file = slides_snap / f"{sid}.meta.json"
+                    if meta_file.is_file():
+                        atomic_write_text(pdir / "meta.json", meta_file.read_text(encoding="utf-8"))
+
+        atomic_write_bytes(pre_export_dest, snap_exp_path.read_bytes())
+
+        new_rev = cur_rev + 1
+        pre_bm["revision"] = new_rev
+        pre_bm["stale"] = False
+        pre_bm["export_path"] = str(pre_export_dest)
+        atomic_write_json(bm_path, pre_bm)
+
+        state["revision"] = new_rev
+        state["authoritative_mode"] = pre_mode
+        if pre_rt_dir:
+            state["active_roundtrip_dir"] = pre_rt_dir
+        else:
+            state.pop("active_roundtrip_dir", None)
+        state["export_pptx"] = str(pre_export_dest)
+        state["last_build_manifest_sha256"] = canonical_sha256(pre_bm)
+        state["qa_passed"] = False
+        state["stage"] = "built"
+        # Preserve rework_round and op_receipts monotonically to prevent patch->rollback loops.
+        save_run_state(rdir, state)
+
+        run_qa_gate(workspace_root, run_id)
+
+        top["rolled_back"] = True
+        top["rolled_back_at"] = _utc_now()
+        top["rollback_revision"] = new_rev
+        atomic_write_json(patches_dir / top_id / "receipt.json", top)
+
+        state = load_run_state(rdir)
+        for entry in state.get("patch_history", []):
+            if isinstance(entry, dict) and entry.get("patch_id") == top_id:
+                entry["rolled_back"] = True
+                entry["rollback_revision"] = new_rev
+        state["last_rollback_patch_id"] = top_id
+        save_run_state(rdir, state)
+
+        return {
+            "ok": True,
+            "run_id": run_id,
+            "rolled_back_patch_id": top_id,
+            "revision": new_rev,
+            "rework_round": state.get("rework_round", 0),
+            "authoritative_mode": state.get("authoritative_mode"),
+            "export_pptx": state.get("export_pptx"),
+            "export_sha256": pre_bm.get("export_sha256"),
+            "qa_passed": bool(state.get("qa_passed")),
+        }

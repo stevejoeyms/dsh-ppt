@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Any, Iterator
 from unittest import mock
 
+from PIL import Image, ImageDraw
 from pptx import Presentation
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -29,10 +34,22 @@ from ppt_expert_engine.compiler import (  # noqa: E402
     parse_roundtrip_receipt,
     verify_compiled_native_objects,
 )
+from ppt_expert_engine.delivery import evaluate_delivery_gate  # noqa: E402
 from ppt_expert_engine.errors import EngineError  # noqa: E402
-from ppt_expert_engine.patcher import apply_review_patch, unpack_roundtrip  # noqa: E402
+from ppt_expert_engine.patcher import apply_review_patch, rollback_review_patch, unpack_roundtrip  # noqa: E402
 from ppt_expert_engine.qa_lint import lint_post_pptx, lint_pre_svgs, run_qa_gate  # noqa: E402
-from ppt_expert_engine.render_preview import render_pptx_preview  # noqa: E402
+from ppt_expert_engine.render_preview import (  # noqa: E402
+    LibreOfficeRenderer,
+    RendererBackend,
+    _RENDERER_REGISTRY,
+    build_contact_sheet,
+    check_dimensions_and_aspect,
+    check_page_count,
+    diff_render_pages,
+    register_renderer,
+    render_pptx_preview,
+)
+from ppt_expert_engine.review import load_review_history  # noqa: E402
 from ppt_expert_engine.security import resolve_contained_path, validate_pptx_archive  # noqa: E402
 from ppt_expert_engine.vendor import run_ppt_master_script  # noqa: E402
 from ppt_expert_engine.workflow import (  # noqa: E402
@@ -1961,6 +1978,1686 @@ class TestQaPatchE2E(unittest.TestCase):
             validate_pptx_archive(resolved_cn)
             init_cn = init_run(cn_ws, "run_cn_ok")
             self.assertTrue(init_cn["ok"])
+
+    @staticmethod
+    def _passing_gates() -> dict[str, str]:
+        return {f"G{i}": "PASS" for i in range(1, 7)}
+
+    @staticmethod
+    def _passing_passes() -> dict[str, str]:
+        return {
+            "pass_1_headline_readthrough": "PASS",
+            "pass_2_title_masked_penetration": "PASS",
+            "pass_3_data_tie_out_audit": "PASS",
+            "pass_4_three_sec_squint_grayscale": "PASS",
+            "pass_5_pdf_flip_6zone_stability": "PASS",
+        }
+
+    @staticmethod
+    def _snapshot_tree(root_dir: Path) -> dict[str, tuple[int, str]]:
+        snap: dict[str, tuple[int, str]] = {}
+        for p in sorted(root_dir.rglob("*")):
+            if p.is_file():
+                rel = str(p.relative_to(root_dir))
+                st = p.stat()
+                snap[rel] = (st.st_mtime_ns, _sha256_file(p))
+        return snap
+
+    @contextmanager
+    def _pillow_renderer(self, backend_id: str = "pillow_mock") -> Iterator[str]:
+        class _PillowSlideRenderer:
+            def __init__(self, bid: str) -> None:
+                self.backend_id = bid
+                self.fidelity_tier = "mock_pillow"
+
+            def probe(self) -> dict[str, Any] | None:
+                return {"backend_id": self.backend_id, "fidelity_tier": self.fidelity_tier}
+
+            def render(
+                self,
+                pptx_path: Path,
+                work_dir: Path,
+                dpi: int = 150,
+                timeout_sec: int = 120,
+            ) -> list[Path]:
+                work_dir.mkdir(parents=True, exist_ok=True)
+                for stale in work_dir.glob("slide-*.png"):
+                    stale.unlink(missing_ok=True)
+                prs = Presentation(str(pptx_path))
+                out_paths: list[Path] = []
+                def _collect_texts(shapes: Any) -> list[str]:
+                    collected: list[str] = []
+                    for shape in shapes:
+                        if getattr(shape, "has_text_frame", False):
+                            collected.append(shape.text_frame.text)
+                        if hasattr(shape, "shapes"):
+                            collected.extend(_collect_texts(shape.shapes))
+                    return collected
+
+                for idx, slide in enumerate(prs.slides, start=1):
+                    texts = _collect_texts(slide.shapes)
+                    digest = hashlib.sha256("\n".join(texts).encode("utf-8")).hexdigest()
+                    img = Image.new("RGB", (640, 360), (255, 255, 255))
+                    draw = ImageDraw.Draw(img)
+                    r = int(digest[0:2], 16)
+                    g = int(digest[2:4], 16)
+                    b = int(digest[4:6], 16)
+                    draw.rectangle([24, 24, 616, 96], fill=(r, g, b))
+                    draw.rectangle([24, 120, 616, 336], outline=(26, 32, 44), width=3)
+                    draw.text((40, 48), f"S{idx}:{digest[:16]}", fill=(255, 255, 255))
+                    out_p = work_dir / f"slide-{idx}.png"
+                    img.save(out_p, format="PNG")
+                    out_paths.append(out_p)
+                return out_paths
+
+        renderer = _PillowSlideRenderer(backend_id)
+        self.assertIsInstance(renderer, RendererBackend)
+        register_renderer(renderer)
+        try:
+            yield backend_id
+        finally:
+            _RENDERER_REGISTRY.pop(backend_id, None)
+
+    def test_14_render_preview_required_timeout_cjk_and_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            cjk_ws = ws / "中文工作区" / "项目报告"
+            cjk_ws.mkdir(parents=True)
+
+            # T-01a: Without renderer: --run-id --required writes UNVERIFIED and raises/exits RENDERER_UNAVAILABLE;
+            # standalone --pptx without --required/--run-id returns SKIPPED_NO_RENDERER.
+            rdir, _, svg2 = self._setup_two_slide_run(cjk_ws, "run_render_cjk", confirm=True)
+            built = build_pptx(cjk_ws, "run_render_cjk")
+            run_qa_gate(cjk_ws, "run_render_cjk")
+            export_pptx = Path(built["output_pptx"])
+
+            with mock.patch("ppt_expert_engine.render_preview.resolve_renderer", return_value=None):
+                with self.assertRaises(EngineError) as ctx_req:
+                    render_pptx_preview(None, cjk_ws, run_id="run_render_cjk", required=True)
+                self.assertEqual(ctx_req.exception.code, "RENDERER_UNAVAILABLE")
+
+            unverified_ptr = json.loads((rdir / "render_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(unverified_ptr["status"], "UNVERIFIED")
+            self.assertFalse(unverified_ptr["delivery_eligible"])
+            self.assertFalse(unverified_ptr["visual_verified"])
+            unverified_archived = list((rdir / ".review" / "renders").glob("*_unverified/render_report.json"))
+            self.assertGreaterEqual(len(unverified_archived), 1)
+            self.assertEqual(
+                json.loads(unverified_archived[0].read_text(encoding="utf-8"))["status"],
+                "UNVERIFIED",
+            )
+
+            # CLI --required --backend missing_backend also fails closed with exit 2 and RENDERER_UNAVAILABLE
+            p_cli_unavail = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "ppt_expert_engine.cli",
+                    "--host-workspace",
+                    str(cjk_ws),
+                    "render-preview",
+                    "--workspace",
+                    str(cjk_ws),
+                    "--run-id",
+                    "run_render_cjk",
+                    "--required",
+                    "--backend",
+                    "nonexistent_backend",
+                ],
+                cwd=PROJECT_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_cli_unavail.returncode, 2)
+            cli_unavail_json = json.loads(p_cli_unavail.stdout)
+            self.assertFalse(cli_unavail_json["ok"])
+            self.assertEqual(cli_unavail_json["error_code"], "RENDERER_UNAVAILABLE")
+
+            # Standalone --pptx without --required/--run-id returns SKIPPED_NO_RENDERER
+            cjk_standalone_pptx = cjk_ws / "季度汇报.pptx"
+            shutil.copy2(export_pptx, cjk_standalone_pptx)
+            with mock.patch("ppt_expert_engine.render_preview.resolve_renderer", return_value=None):
+                standalone_skip = render_pptx_preview(cjk_standalone_pptx, cjk_ws)
+            self.assertTrue(standalone_skip["ok"])
+            self.assertEqual(standalone_skip["status"], "SKIPPED_NO_RENDERER")
+            self.assertFalse(standalone_skip["delivery_eligible"])
+
+            # T-01b: Process-group timeout kill on LibreOfficeRenderer
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 42424
+            fake_proc.communicate.side_effect = [
+                subprocess.TimeoutExpired(cmd="soffice", timeout=1),
+                ("", ""),
+            ]
+            lo_renderer = LibreOfficeRenderer()
+            with (
+                mock.patch.object(
+                    lo_renderer,
+                    "probe",
+                    return_value={"backend_id": "libreoffice", "fidelity_tier": "open_office", "soffice": "soffice", "pdftoppm": "pdftoppm"},
+                ),
+                mock.patch("ppt_expert_engine.render_preview.subprocess.Popen", return_value=fake_proc) as m_popen,
+                mock.patch("ppt_expert_engine.render_preview.os.killpg") as m_killpg,
+            ):
+                with self.assertRaises(EngineError) as ctx_timeout:
+                    lo_renderer.render(cjk_standalone_pptx, ws / "lo_timeout_out", timeout_sec=1)
+                self.assertEqual(ctx_timeout.exception.code, "RENDER_PREVIEW_FAILED")
+                self.assertIn("timed out", ctx_timeout.exception.message)
+                self.assertTrue(m_popen.call_args.kwargs.get("start_new_session"))
+                m_killpg.assert_called_once_with(42424, signal.SIGKILL)
+
+            # T-02a: LibreOfficeRenderer CJK path ASCII copy, stale PNG cleanup, and slide-10 numeric ordering
+            lo_work = ws / "lo_cjk_work"
+            lo_work.mkdir(parents=True)
+            stale_png = lo_work / "slide-999.png"
+            stale_png.write_bytes(b"stale")
+            observed_cmds: list[list[str]] = []
+
+            def _fake_run_with_timeout(cmd: list[str], *, timeout_sec: int, label: str) -> subprocess.CompletedProcess[str]:
+                observed_cmds.append(cmd)
+                if "soffice" in cmd[0]:
+                    # Source PPTX copied to pure ASCII temp path before soffice runs
+                    self.assertTrue(cmd[-1].isascii(), f"Expected ASCII temp pptx path, got {cmd[-1]}")
+                    self.assertTrue(Path(cmd[-1]).is_file())
+                    out_dir = Path(cmd[cmd.index("--outdir") + 1])
+                    (out_dir / "deck.pdf").write_bytes(b"%PDF-1.4\n%fake timestamp 2026-12-16\n")
+                else:
+                    # Emit 10 slides including slide-10.png to verify numeric sorting; stale-999 must already be removed
+                    self.assertFalse(stale_png.exists())
+                    for i in range(1, 11):
+                        im = Image.new("RGB", (160, 90), (255, 255, 255))
+                        im.save(lo_work / f"slide-{i}.png", format="PNG")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with (
+                mock.patch.object(
+                    lo_renderer,
+                    "probe",
+                    return_value={"backend_id": "libreoffice", "fidelity_tier": "open_office", "soffice": "soffice", "pdftoppm": "pdftoppm"},
+                ),
+                mock.patch("ppt_expert_engine.render_preview._run_with_timeout", side_effect=_fake_run_with_timeout),
+            ):
+                lo_pngs = lo_renderer.render(cjk_standalone_pptx, lo_work)
+            self.assertEqual([p.name for p in lo_pngs], [f"slide-{i}.png" for i in range(1, 11)])
+            self.assertEqual(len(observed_cmds), 2)
+
+            # T-02b: Deterministic Pillow RendererBackend, immutable archive, stable render_sha256,
+            # page_count / dimensions / blank_suspect / paginated contact sheet / diff_render_pages
+            with self._pillow_renderer("pillow_mock"):
+                r1 = render_pptx_preview(
+                    None,
+                    cjk_ws,
+                    run_id="run_render_cjk",
+                    required=True,
+                    contact_sheet=True,
+                    backend="pillow_mock",
+                )
+                r2 = render_pptx_preview(
+                    None,
+                    cjk_ws,
+                    run_id="run_render_cjk",
+                    required=True,
+                    contact_sheet=True,
+                    backend="pillow_mock",
+                )
+                self.assertEqual(r1["status"], "RENDERED")
+                self.assertTrue(r1["visual_verified"])
+                self.assertTrue(r1["delivery_eligible"])
+                self.assertEqual(r1["render_sha256"], r2["render_sha256"])
+                self.assertNotEqual(r1["render_id"], r2["render_id"])
+                self.assertTrue((Path(r1["output_dir"]) / "render_report.json").is_file())
+                self.assertTrue((Path(r2["output_dir"]) / "render_report.json").is_file())
+                self.assertEqual(len(r1["contact_sheets"]), 1)
+                self.assertTrue(Path(r1["contact_sheets"][0]["path"]).name == "contact-sheet.png")
+                self.assertTrue(all(p["blank_suspect"] is False for p in r1["pages"]))
+
+                # check_page_count & check_dimensions_and_aspect & advisory blank_suspect
+                png_list = [Path(p["path"]) for p in r1["pages"]]
+                self.assertTrue(check_page_count(png_list, 2)["ok"])
+                with self.assertRaises(EngineError) as ctx_cnt:
+                    check_page_count(png_list, 3)
+                self.assertEqual(ctx_cnt.exception.code, "RENDER_PAGE_COUNT_MISMATCH")
+
+                dim_ok = check_dimensions_and_aspect(png_list, expected_aspect=16.0 / 9.0)
+                self.assertEqual(len(dim_ok), 2)
+                blank_png = ws / "blank_advisory.png"
+                Image.new("RGB", (640, 360), (255, 255, 255)).save(blank_png, format="PNG")
+                dim_blank = check_dimensions_and_aspect([blank_png], expected_aspect=16.0 / 9.0)
+                self.assertTrue(dim_blank[0]["blank_suspect"])
+
+                wrong_aspect_png = ws / "square_bad.png"
+                Image.new("RGB", (400, 400), (255, 255, 255)).save(wrong_aspect_png, format="PNG")
+                with self.assertRaises(EngineError) as ctx_asp:
+                    check_dimensions_and_aspect([wrong_aspect_png], expected_aspect=16.0 / 9.0)
+                self.assertEqual(ctx_asp.exception.code, "RENDER_ASPECT_MISMATCH")
+
+                # Paginated contact sheet (17 slides -> 2 sheets: 16 + 1)
+                many_pngs: list[Path] = []
+                many_dir = ws / "many_slides"
+                many_dir.mkdir(parents=True)
+                for idx in range(1, 18):
+                    p = many_dir / f"slide-{idx}.png"
+                    Image.new("RGB", (320, 180), (idx * 10, 80, 140)).save(p, format="PNG")
+                    many_pngs.append(p)
+                sheets = build_contact_sheet(many_pngs, ws / "sheets_out")
+                self.assertEqual(len(sheets), 2)
+                self.assertEqual(Path(sheets[0]["path"]).name, "contact-sheet-01.png")
+                self.assertEqual(len(sheets[0]["page_ids"]), 16)
+                self.assertEqual(Path(sheets[1]["path"]).name, "contact-sheet-02.png")
+                self.assertEqual(len(sheets[1]["page_ids"]), 1)
+
+                # Modify 1 slide (p02), rebuild + QA + re-render -> diff_render_pages detects changed vs unchanged
+                svg2_updated = cjk_ws / "src_p02_updated.svg"
+                svg2_updated.write_text(_valid_shape_svg(title="Slide Two: Visual Diff Changed"), encoding="utf-8")
+                compile_slide(cjk_ws, "run_render_cjk", "p02", svg2_updated)
+                build_pptx(cjk_ws, "run_render_cjk")
+                run_qa_gate(cjk_ws, "run_render_cjk")
+                r3 = render_pptx_preview(
+                    None,
+                    cjk_ws,
+                    run_id="run_render_cjk",
+                    required=True,
+                    contact_sheet=True,
+                    backend="pillow_mock",
+                )
+                diff = diff_render_pages(r2, r3)
+                self.assertEqual(diff["changed_pages"], ["p02"])
+                self.assertEqual(diff["unchanged_pages"], ["p01"])
+                self.assertEqual(diff["added_pages"], [])
+                self.assertEqual(diff["removed_pages"], [])
+
+    def test_15_strict_review_evidence_carry_forward_and_oscillation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            rdir, _, _ = self._setup_two_slide_run(ws, "run_strict_rev", confirm=True)
+            built = build_pptx(ws, "run_strict_rev")
+            run_qa_gate(ws, "run_strict_rev")
+
+            with self._pillow_renderer("pillow_mock"):
+                rend0 = render_pptx_preview(
+                    None,
+                    ws,
+                    run_id="run_strict_rev",
+                    required=True,
+                    contact_sheet=True,
+                    backend="pillow_mock",
+                )
+                p_shas = {p["page_id"]: p["png_sha256"] for p in rend0["pages"]}
+                p01_sha = p_shas["p01"]
+                p02_sha = p_shas["p02"]
+
+                # T-03a: Strict rejections (zero-write to review_report.json and .review/reviews/)
+                bad_cases = [
+                    (
+                        "wrong_page_png_hash",
+                        {
+                            "is_isolated": True,
+                            "overall_verdict": "NEEDS_PATCH",
+                            "fatal_gates": self._passing_gates(),
+                            "five_passes": self._passing_passes(),
+                            "findings": [
+                                {
+                                    "page_id": "p01",
+                                    "category": "layout",
+                                    "severity": "high",
+                                    "issue": "Wrong hash cited.",
+                                    "decision": "accept",
+                                    "reason": "Testing strict page hash binding.",
+                                    "evidence": {"png_sha256": p02_sha},
+                                }
+                            ],
+                        },
+                    ),
+                    (
+                        "contact_sheet_for_G1",
+                        {
+                            "is_isolated": True,
+                            "overall_verdict": "NEEDS_PATCH",
+                            "fatal_gates": self._passing_gates(),
+                            "five_passes": self._passing_passes(),
+                            "findings": [
+                                {
+                                    "page_id": "p01",
+                                    "category": "fact",
+                                    "severity": "high",
+                                    "fatal_gate": "G1",
+                                    "issue": "Cited contact sheet for G1.",
+                                    "decision": "accept",
+                                    "reason": "Should be rejected.",
+                                    "evidence": {"file": "contact-sheet.png", "png_sha256": p01_sha},
+                                }
+                            ],
+                        },
+                    ),
+                    (
+                        "contact_sheet_for_resolved",
+                        {
+                            "is_isolated": True,
+                            "overall_verdict": "PASS",
+                            "fatal_gates": self._passing_gates(),
+                            "five_passes": self._passing_passes(),
+                            "findings": [
+                                {
+                                    "page_id": "p01",
+                                    "category": "layout",
+                                    "severity": "medium",
+                                    "issue": "Resolved via contact sheet.",
+                                    "decision": "accept",
+                                    "status": "resolved",
+                                    "reason": "Should be rejected.",
+                                    "evidence": f"contact-sheet.png {p01_sha}",
+                                }
+                            ],
+                        },
+                    ),
+                    (
+                        "g1_unknown_with_pass",
+                        {
+                            "is_isolated": True,
+                            "overall_verdict": "PASS",
+                            "fatal_gates": {**self._passing_gates(), "G1": "UNKNOWN"},
+                            "five_passes": self._passing_passes(),
+                            "findings": [],
+                        },
+                    ),
+                ]
+                for label, bad_payload in bad_cases:
+                    with self.subTest(case=label):
+                        with self.assertRaises(EngineError) as ctx_bad:
+                            save_review_report(ws, "run_strict_rev", bad_payload, strict=True)
+                        self.assertEqual(ctx_bad.exception.code, "INVALID_REVIEW_REPORT")
+                        self.assertFalse((rdir / "review_report.json").exists())
+                        self.assertEqual(load_review_history(rdir), [])
+
+                # T-03b: Non-isolated strict PASS caps at READY_FOR_HUMAN
+                non_iso_res = save_review_report(
+                    ws,
+                    "run_strict_rev",
+                    {
+                        "is_isolated": False,
+                        "overall_verdict": "PASS",
+                        "fatal_gates": self._passing_gates(),
+                        "five_passes": self._passing_passes(),
+                        "findings": [
+                            {
+                                "page_id": "deck",
+                                "category": "logic",
+                                "severity": "low",
+                                "issue": "Deck flow check.",
+                                "decision": "reject",
+                                "status": "rejected",
+                                "reason": "Confirmed intentional ordering.",
+                                "evidence": {"png_sha256": p01_sha},
+                            }
+                        ],
+                    },
+                    strict=True,
+                )
+                self.assertTrue(non_iso_res["ok"])
+                self.assertEqual(non_iso_res["max_decision"], "READY_FOR_HUMAN")
+                self.assertEqual(
+                    json.loads((rdir / "review_report.json").read_text(encoding="utf-8"))["review_cap"],
+                    "READY_FOR_HUMAN",
+                )
+
+                # T-04a: Coverage carry_forward requires prior review history & prev_png_sha256;
+                # quantitative_or_takeaway_changed triggers G1/G4 re-check.
+                init_run(ws, "run_cov_fresh")
+                save_plan(
+                    ws,
+                    "run_cov_fresh",
+                    {
+                        "title": "Cov Fresh",
+                        "out_of_scope": ["Legacy"],
+                        "slides": [{"slide_id": "p01", "seq": 1, "title": "S1"}],
+                    },
+                )
+                confirm_plan(ws, "run_cov_fresh")
+                f_svg = ws / "cov_p01.svg"
+                f_svg.write_text(_valid_shape_svg(), encoding="utf-8")
+                compile_slide(ws, "run_cov_fresh", "p01", f_svg)
+                build_pptx(ws, "run_cov_fresh")
+                run_qa_gate(ws, "run_cov_fresh")
+                rend_fresh = render_pptx_preview(None, ws, run_id="run_cov_fresh", required=True, backend="pillow_mock")
+                fresh_p01_sha = rend_fresh["pages"][0]["png_sha256"]
+
+                with self.assertRaises(EngineError) as ctx_no_hist:
+                    save_review_report(
+                        ws,
+                        "run_cov_fresh",
+                        {
+                            "is_isolated": True,
+                            "overall_verdict": "PASS",
+                            "fatal_gates": self._passing_gates(),
+                            "five_passes": self._passing_passes(),
+                            "coverage": {
+                                "reviewed_pages": [],
+                                "carried_forward_pages": [{"page_id": "p01", "prev_png_sha256": fresh_p01_sha}],
+                            },
+                            "findings": [],
+                        },
+                        strict=True,
+                    )
+                self.assertEqual(ctx_no_hist.exception.code, "INVALID_REVIEW_REPORT")
+
+                with self.assertRaises(EngineError) as ctx_quant_g4:
+                    save_review_report(
+                        ws,
+                        "run_cov_fresh",
+                        {
+                            "is_isolated": True,
+                            "overall_verdict": "NEEDS_PATCH",
+                            "fatal_gates": {**self._passing_gates(), "G4": "UNKNOWN"},
+                            "five_passes": self._passing_passes(),
+                            "coverage": {"reviewed_pages": ["p01"], "quantitative_or_takeaway_changed": True},
+                            "findings": [],
+                        },
+                        strict=True,
+                    )
+                self.assertEqual(ctx_quant_g4.exception.code, "INVALID_REVIEW_REPORT")
+
+                # T-04b: Round 0 (archived round_001/002) unresolved high finding auto-carries forward
+                # into partial Round 1 re-review without triggering oscillation_detected,
+                # whereas reopened finding with recurring finding_fingerprint triggers oscillation_detected=True.
+                rdir_osc, _, _ = self._setup_two_slide_run(ws, "run_osc_carry", confirm=True)
+                build_pptx(ws, "run_osc_carry")
+                run_qa_gate(ws, "run_osc_carry")
+                rend_r0 = render_pptx_preview(None, ws, run_id="run_osc_carry", required=True, backend="pillow_mock")
+                r0_shas = {p["page_id"]: p["png_sha256"] for p in rend_r0["pages"]}
+
+                save_review_report(
+                    ws,
+                    "run_osc_carry",
+                    {
+                        "is_isolated": True,
+                        "overall_verdict": "NEEDS_PATCH",
+                        "fatal_gates": self._passing_gates(),
+                        "five_passes": self._passing_passes(),
+                        "findings": [
+                            {
+                                "finding_id": "f_high_p01",
+                                "finding_fingerprint": "fp_p01_high",
+                                "page_id": "p01",
+                                "category": "fact",
+                                "severity": "high",
+                                "issue": "Q4 subtotal missing footnote.",
+                                "decision": "accept",
+                                "reason": "Needs footnote alignment.",
+                                "evidence": {"png_sha256": r0_shas["p01"]},
+                            },
+                            {
+                                "finding_id": "f_high_p02",
+                                "finding_fingerprint": "fp_p02_layout",
+                                "page_id": "p02",
+                                "category": "layout",
+                                "severity": "high",
+                                "issue": "Card header overlaps border.",
+                                "decision": "accept",
+                                "reason": "Fix p02 spacing.",
+                                "evidence": {"png_sha256": r0_shas["p02"]},
+                            },
+                        ],
+                    },
+                    strict=True,
+                )
+
+                # Patch p02 using f_high_p02 and re-render
+                p02_fix = ws / "osc_p02_fix.svg"
+                p02_fix.write_text(_valid_shape_svg(title="Slide Two: Fixed Spacing"), encoding="utf-8")
+                apply_review_patch(
+                    ws,
+                    "run_osc_carry",
+                    [{"slide_id": "p02", "svg_path": str(p02_fix)}],
+                    mode="svg_patch",
+                    finding_ids=["f_high_p02"],
+                    base_export_sha256=rend_r0["export_sha256"],
+                    origin="finding_bound",
+                )
+                rend_r1 = render_pptx_preview(None, ws, run_id="run_osc_carry", required=True, backend="pillow_mock")
+                r1_shas = {p["page_id"]: p["png_sha256"] for p in rend_r1["pages"]}
+
+                # Missing prev_png_sha256 in carried_forward_pages rejected
+                with self.assertRaises(EngineError) as ctx_cf_hash:
+                    save_review_report(
+                        ws,
+                        "run_osc_carry",
+                        {
+                            "is_isolated": True,
+                            "overall_verdict": "NEEDS_PATCH",
+                            "fatal_gates": self._passing_gates(),
+                            "five_passes": self._passing_passes(),
+                            "coverage": {
+                                "reviewed_pages": ["p02"],
+                                "carried_forward_pages": [{"page_id": "p01"}],
+                            },
+                            "findings": [],
+                        },
+                        strict=True,
+                    )
+                self.assertEqual(ctx_cf_hash.exception.code, "INVALID_REVIEW_REPORT")
+
+                # Partial re-review only resolves f_high_p02 and omits f_high_p01 -> f_high_p01 auto-carries forward
+                # and oscillation_detected stays False!
+                r1_saved = save_review_report(
+                    ws,
+                    "run_osc_carry",
+                    {
+                        "is_isolated": True,
+                        "overall_verdict": "NEEDS_PATCH",
+                        "fatal_gates": self._passing_gates(),
+                        "five_passes": self._passing_passes(),
+                        "coverage": {
+                            "reviewed_pages": ["p02"],
+                            "carried_forward_pages": [{"page_id": "p01", "prev_png_sha256": r0_shas["p01"]}],
+                            "quantitative_or_takeaway_changed": True,
+                        },
+                        "findings": [
+                            {
+                                "finding_id": "f_high_p02",
+                                "finding_fingerprint": "fp_p02_layout",
+                                "page_id": "p02",
+                                "category": "layout",
+                                "severity": "high",
+                                "issue": "Card header overlaps border.",
+                                "decision": "accept",
+                                "status": "resolved",
+                                "reason": "Verified fixed in p02 render.",
+                                "evidence": {"png_sha256": r1_shas["p02"]},
+                            }
+                        ],
+                    },
+                    strict=True,
+                )
+                self.assertEqual(r1_saved["carried_forward_count"], 1)
+                self.assertFalse(r1_saved["oscillation_detected"])
+                r1_doc = json.loads((rdir_osc / "review_report.json").read_text(encoding="utf-8"))
+                carried = [f for f in r1_doc["findings"] if f.get("finding_id") == "f_high_p01"]
+                self.assertEqual(len(carried), 1)
+                self.assertTrue(carried[0].get("carried_forward"))
+                self.assertEqual(carried[0]["status"], "accepted")
+
+                # Reopening previously resolved fingerprint fp_p02_layout triggers oscillation_detected == True
+                r2_saved = save_review_report(
+                    ws,
+                    "run_osc_carry",
+                    {
+                        "is_isolated": True,
+                        "overall_verdict": "NEEDS_PATCH",
+                        "fatal_gates": self._passing_gates(),
+                        "five_passes": self._passing_passes(),
+                        "findings": [
+                            {
+                                "finding_id": "f_high_p02_reopen",
+                                "finding_fingerprint": "fp_p02_layout",
+                                "page_id": "p02",
+                                "category": "layout",
+                                "severity": "high",
+                                "issue": "Card header overlaps border again.",
+                                "decision": "accept",
+                                "status": "regressed",
+                                "reason": "Regressed across rounds.",
+                                "evidence": {"png_sha256": r1_shas["p02"]},
+                            }
+                        ],
+                    },
+                    strict=True,
+                )
+                self.assertTrue(r2_saved["oscillation_detected"])
+                self.assertEqual(len(load_review_history(rdir_osc)), 3)
+
+    def test_16_readonly_delivery_gate_matrix_and_zero_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            rdir, _, _ = self._setup_two_slide_run(ws, "run_deliv_gate", confirm=True)
+            built = build_pptx(ws, "run_deliv_gate")
+            run_qa_gate(ws, "run_deliv_gate")
+
+            def _assert_gate_zero_write(
+                expected_decision: str,
+                expected_milestone: str,
+                *,
+                also_cli: bool = False,
+            ) -> dict[str, Any]:
+                before = self._snapshot_tree(rdir)
+                before_stage = load_run_state(rdir)["stage"]
+                res = evaluate_delivery_gate(ws, "run_deliv_gate")
+                self.assertEqual(res["delivery_decision"], expected_decision)
+                self.assertEqual(res["evidence_milestone"], expected_milestone)
+                self.assertEqual(res["ok"], expected_decision == "PASS")
+                self.assertEqual(load_run_state(rdir)["stage"], before_stage)
+                self.assertEqual(self._snapshot_tree(rdir), before)
+                if also_cli:
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            "-m",
+                            "ppt_expert_engine.cli",
+                            "--host-workspace",
+                            str(ws),
+                            "delivery-gate",
+                            "--workspace",
+                            str(ws),
+                            "--run-id",
+                            "run_deliv_gate",
+                        ],
+                        cwd=PROJECT_ROOT,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                    cli_res = json.loads(proc.stdout)
+                    self.assertEqual(cli_res["delivery_decision"], expected_decision)
+                    self.assertEqual(cli_res["evidence_milestone"], expected_milestone)
+                    self.assertEqual(self._snapshot_tree(rdir), before)
+                return res
+
+            # (a1) No render -> UNVERIFIED / QA_READY
+            _assert_gate_zero_write("UNVERIFIED", "QA_READY", also_cli=True)
+
+            with self._pillow_renderer("pillow_mock"):
+                rend0 = render_pptx_preview(None, ws, run_id="run_deliv_gate", required=True, backend="pillow_mock")
+                p01_sha = rend0["pages"][0]["png_sha256"]
+
+                # (a2) v1 non-bound review -> UNVERIFIED / RENDERED
+                save_review_report(
+                    ws,
+                    "run_deliv_gate",
+                    {
+                        "is_isolated": True,
+                        "findings": [
+                            {
+                                "page_id": "p01",
+                                "category": "layout",
+                                "issue": "Minor note.",
+                                "decision": "reject",
+                                "reason": "Acceptable.",
+                            }
+                        ],
+                    },
+                    strict=False,
+                )
+                _assert_gate_zero_write("UNVERIFIED", "RENDERED")
+
+                # (b) is_isolated=False -> READY_FOR_HUMAN / REVIEW_PASS
+                save_review_report(
+                    ws,
+                    "run_deliv_gate",
+                    {
+                        "is_isolated": False,
+                        "overall_verdict": "PASS",
+                        "fatal_gates": self._passing_gates(),
+                        "five_passes": self._passing_passes(),
+                        "findings": [],
+                    },
+                    strict=True,
+                )
+                _assert_gate_zero_write("READY_FOR_HUMAN", "REVIEW_PASS")
+
+                # (d1) Unresolved high/accept with rework_round < 2 -> NEEDS_PATCH / RENDERED
+                save_review_report(
+                    ws,
+                    "run_deliv_gate",
+                    {
+                        "is_isolated": True,
+                        "overall_verdict": "NEEDS_PATCH",
+                        "fatal_gates": self._passing_gates(),
+                        "five_passes": self._passing_passes(),
+                        "findings": [
+                            {
+                                "finding_id": "f_dg_high",
+                                "finding_fingerprint": "fp_dg_high",
+                                "page_id": "p01",
+                                "category": "layout",
+                                "severity": "high",
+                                "issue": "Fix p01 title margin.",
+                                "decision": "accept",
+                                "reason": "Actionable.",
+                                "evidence": {"png_sha256": p01_sha},
+                            }
+                        ],
+                    },
+                    strict=True,
+                )
+                dg_np = _assert_gate_zero_write("NEEDS_PATCH", "RENDERED")
+                self.assertIn("f_dg_high", dg_np["blocking_finding_ids"])
+
+                # (c) Patch applied without re-render -> stale render_report -> UNVERIFIED / QA_READY
+                p01_r1 = ws / "dg_p01_r1.svg"
+                p01_r1.write_text(_valid_shape_svg(title="Slide One: Patched Round 1"), encoding="utf-8")
+                apply_review_patch(
+                    ws,
+                    "run_deliv_gate",
+                    [{"slide_id": "p01", "svg_path": str(p01_r1)}],
+                    mode="svg_patch",
+                    finding_ids=["f_dg_high"],
+                    base_export_sha256=built["export_sha256"],
+                    origin="finding_bound",
+                )
+                _assert_gate_zero_write("UNVERIFIED", "QA_READY")
+
+                # Re-render after patch #1
+                rend1 = render_pptx_preview(None, ws, run_id="run_deliv_gate", required=True, backend="pillow_mock")
+                p01_r1_sha = rend1["pages"][0]["png_sha256"]
+
+                # (d2) needs_user finding -> NEEDS_HUMAN / RENDERED
+                save_review_report(
+                    ws,
+                    "run_deliv_gate",
+                    {
+                        "is_isolated": True,
+                        "overall_verdict": "NEEDS_HUMAN",
+                        "fatal_gates": self._passing_gates(),
+                        "five_passes": self._passing_passes(),
+                        "findings": [
+                            {
+                                "finding_id": "f_dg_user",
+                                "page_id": "p01",
+                                "category": "fact",
+                                "severity": "high",
+                                "issue": "Confirm external metric definition.",
+                                "decision": "needs_user",
+                                "reason": "Requires business owner.",
+                                "evidence": {"png_sha256": p01_r1_sha},
+                            }
+                        ],
+                    },
+                    strict=True,
+                )
+                _assert_gate_zero_write("NEEDS_HUMAN", "RENDERED")
+
+                # (d3) oscillation_detected -> NEEDS_HUMAN / RENDERED (reopen fp_dg_high after marking resolved)
+                save_review_report(
+                    ws,
+                    "run_deliv_gate",
+                    {
+                        "is_isolated": True,
+                        "overall_verdict": "PASS",
+                        "fatal_gates": self._passing_gates(),
+                        "five_passes": self._passing_passes(),
+                        "findings": [
+                            {
+                                "finding_id": "f_dg_high",
+                                "finding_fingerprint": "fp_dg_high",
+                                "page_id": "p01",
+                                "category": "layout",
+                                "severity": "high",
+                                "issue": "Fix p01 title margin.",
+                                "decision": "accept",
+                                "status": "resolved",
+                                "reason": "Resolved.",
+                                "evidence": {"png_sha256": p01_r1_sha},
+                            },
+                            {
+                                "finding_id": "f_dg_user",
+                                "page_id": "p01",
+                                "category": "fact",
+                                "severity": "high",
+                                "issue": "Confirm external metric definition.",
+                                "decision": "needs_user",
+                                "status": "waived",
+                                "reason": "Confirmed by owner.",
+                                "evidence": {"png_sha256": p01_r1_sha},
+                            },
+                        ],
+                    },
+                    strict=True,
+                )
+                # (e) Clean isolated strict PASS -> DELIVERABLE / PASS (also via CLI)
+                _assert_gate_zero_write("PASS", "DELIVERABLE", also_cli=True)
+
+                # Reopen resolved fingerprint -> oscillation_detected -> NEEDS_HUMAN
+                save_review_report(
+                    ws,
+                    "run_deliv_gate",
+                    {
+                        "is_isolated": True,
+                        "overall_verdict": "NEEDS_PATCH",
+                        "fatal_gates": self._passing_gates(),
+                        "five_passes": self._passing_passes(),
+                        "findings": [
+                            {
+                                "finding_id": "f_dg_osc",
+                                "finding_fingerprint": "fp_dg_high",
+                                "page_id": "p01",
+                                "category": "layout",
+                                "severity": "medium",
+                                "issue": "Title margin regressed.",
+                                "decision": "accept",
+                                "status": "regressed",
+                                "reason": "Oscillating.",
+                                "evidence": {"png_sha256": p01_r1_sha},
+                            }
+                        ],
+                    },
+                    strict=True,
+                )
+                _assert_gate_zero_write("NEEDS_HUMAN", "RENDERED")
+
+                # (d4) Separate run at rework_round == 2 with unresolved high/accept -> NEEDS_HUMAN
+                self._setup_two_slide_run(ws, "run_deliv_cap", confirm=True)
+                build_pptx(ws, "run_deliv_cap")
+                for rnd in (1, 2):
+                    psvg = ws / f"cap_p02_{rnd}.svg"
+                    psvg.write_text(_valid_shape_svg(title=f"Cap Round {rnd}"), encoding="utf-8")
+                    apply_review_patch(ws, "run_deliv_cap", [{"slide_id": "p02", "svg_path": str(psvg)}], mode="svg_patch")
+                rend_cap = render_pptx_preview(None, ws, run_id="run_deliv_cap", required=True, backend="pillow_mock")
+                save_review_report(
+                    ws,
+                    "run_deliv_cap",
+                    {
+                        "is_isolated": True,
+                        "overall_verdict": "NEEDS_PATCH",
+                        "fatal_gates": self._passing_gates(),
+                        "five_passes": self._passing_passes(),
+                        "findings": [
+                            {
+                                "finding_id": "f_cap_high",
+                                "page_id": "p02",
+                                "category": "layout",
+                                "severity": "high",
+                                "issue": "Still flawed at cap.",
+                                "decision": "accept",
+                                "reason": "Needs human.",
+                                "evidence": {"png_sha256": rend_cap["pages"][1]["png_sha256"]},
+                            }
+                        ],
+                    },
+                    strict=True,
+                )
+                rdir_cap = run_dir_for(ws, "run_deliv_cap", create=False)
+                before_cap = self._snapshot_tree(rdir_cap)
+                dg_cap = evaluate_delivery_gate(ws, "run_deliv_cap")
+                self.assertEqual(dg_cap["delivery_decision"], "NEEDS_HUMAN")
+                self.assertEqual(dg_cap["evidence_milestone"], "RENDERED")
+                self.assertEqual(self._snapshot_tree(rdir_cap), before_cap)
+
+    def test_17_finding_bound_patch_rejections_and_dual_lane_rollforward_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            with self._pillow_renderer("pillow_mock"):
+                # T-06: Finding-bound rejections (zero side effects) + user_requested enforcement
+                rdir, _, _ = self._setup_two_slide_run(ws, "run_patch_bind", confirm=True)
+                built = build_pptx(ws, "run_patch_bind")
+                run_qa_gate(ws, "run_patch_bind")
+                rend = render_pptx_preview(None, ws, run_id="run_patch_bind", required=True, backend="pillow_mock")
+                p_shas = {p["page_id"]: p["png_sha256"] for p in rend["pages"]}
+                exp_sha = built["export_sha256"]
+
+                save_review_report(
+                    ws,
+                    "run_patch_bind",
+                    {
+                        "is_isolated": True,
+                        "overall_verdict": "NEEDS_PATCH",
+                        "fatal_gates": self._passing_gates(),
+                        "five_passes": self._passing_passes(),
+                        "findings": [
+                            {
+                                "finding_id": "f_acc_p01",
+                                "page_id": "p01",
+                                "category": "layout",
+                                "severity": "high",
+                                "issue": "Fix p01.",
+                                "decision": "accept",
+                                "reason": "Accept.",
+                                "evidence": {"png_sha256": p_shas["p01"]},
+                            },
+                            {
+                                "finding_id": "f_rej_p02",
+                                "page_id": "p02",
+                                "category": "layout",
+                                "severity": "high",
+                                "issue": "Reject p02.",
+                                "decision": "reject",
+                                "reason": "Intentional.",
+                                "evidence": {"png_sha256": p_shas["p02"]},
+                            },
+                            {
+                                "finding_id": "f_deck",
+                                "page_id": "deck",
+                                "category": "logic",
+                                "severity": "high",
+                                "issue": "Deck narrative order.",
+                                "decision": "accept",
+                                "reason": "Requires replan.",
+                                "evidence": {"png_sha256": p_shas["p01"]},
+                            },
+                            {
+                                "finding_id": "f_scope_dw",
+                                "page_id": "p01",
+                                "scope": "deck_wide",
+                                "category": "logic",
+                                "severity": "high",
+                                "issue": "Deck-wide template issue.",
+                                "decision": "accept",
+                                "reason": "Requires replan.",
+                                "evidence": {"png_sha256": p_shas["p01"]},
+                            },
+                            {
+                                "finding_id": "f_soft_1",
+                                "page_id": "p01",
+                                "category": "language",
+                                "severity": "medium",
+                                "issue": "Polish 1.",
+                                "decision": "accept",
+                                "reason": "Soft 1.",
+                                "evidence": {"png_sha256": p_shas["p01"]},
+                            },
+                            {
+                                "finding_id": "f_soft_2",
+                                "page_id": "p01",
+                                "category": "language",
+                                "severity": "low",
+                                "issue": "Polish 2.",
+                                "decision": "accept",
+                                "reason": "Soft 2.",
+                                "evidence": {"png_sha256": p_shas["p01"]},
+                            },
+                            {
+                                "finding_id": "f_soft_3",
+                                "page_id": "p01",
+                                "category": "language",
+                                "severity": "medium",
+                                "issue": "Polish 3.",
+                                "decision": "accept",
+                                "reason": "Soft 3.",
+                                "evidence": {"png_sha256": p_shas["p01"]},
+                            },
+                        ],
+                    },
+                    strict=True,
+                )
+
+                cand_p01 = ws / "bind_p01.svg"
+                cand_p01.write_text(_valid_shape_svg(title="Slide One: Candidate"), encoding="utf-8")
+                cand_p02 = ws / "bind_p02.svg"
+                cand_p02.write_text(_valid_shape_svg(title="Slide Two: Candidate"), encoding="utf-8")
+
+                snap_before_rejections = self._snapshot_tree(rdir)
+                rejection_cases = [
+                    ("rejected_finding", [{"slide_id": "p02", "svg_path": str(cand_p02)}], ["f_rej_p02"], exp_sha, "finding_bound", "INVALID_PATCH_REQUEST"),
+                    ("page_mismatch", [{"slide_id": "p02", "svg_path": str(cand_p02)}], ["f_acc_p01"], exp_sha, "finding_bound", "INVALID_PATCH_REQUEST"),
+                    ("soft_cap_exceeded", [{"slide_id": "p01", "svg_path": str(cand_p01)}], ["f_soft_1", "f_soft_2", "f_soft_3"], exp_sha, "finding_bound", "SOFT_FINDING_CAP_EXCEEDED"),
+                    ("deck_page_id", [{"slide_id": "p01", "svg_path": str(cand_p01)}], ["f_deck"], exp_sha, "finding_bound", "DECK_WIDE_REQUIRES_REPLAN"),
+                    ("deck_wide_scope", [{"slide_id": "p01", "svg_path": str(cand_p01)}], ["f_scope_dw"], exp_sha, "finding_bound", "DECK_WIDE_REQUIRES_REPLAN"),
+                    ("stale_export_hash", [{"slide_id": "p01", "svg_path": str(cand_p01)}], ["f_acc_p01"], "0" * 64, "finding_bound", "STALE_EXPORT_HASH"),
+                    ("user_requested_stale_hash", [{"slide_id": "p01", "svg_path": str(cand_p01)}], None, "0" * 64, "user_requested", "STALE_EXPORT_HASH"),
+                ]
+                for label, patches, fids, bsha, orig, expected_code in rejection_cases:
+                    with self.subTest(case=label):
+                        with self.assertRaises(EngineError) as ctx_rej:
+                            apply_review_patch(
+                                ws,
+                                "run_patch_bind",
+                                patches,
+                                mode="svg_patch",
+                                finding_ids=fids,
+                                base_export_sha256=bsha,
+                                origin=orig,
+                            )
+                        self.assertEqual(ctx_rej.exception.code, expected_code)
+                        self.assertEqual(self._snapshot_tree(rdir), snap_before_rejections)
+
+                # Stale review_report.json (mismatched render_sha256) rejected with STALE_REVIEW_REPORT
+                rr_path = rdir / "review_report.json"
+                orig_rr_txt = rr_path.read_text(encoding="utf-8")
+                stale_rr = json.loads(orig_rr_txt)
+                stale_rr["render_sha256"] = "f" * 64
+                rr_path.write_text(json.dumps(stale_rr), encoding="utf-8")
+                with self.assertRaises(EngineError) as ctx_stale_rr:
+                    apply_review_patch(
+                        ws,
+                        "run_patch_bind",
+                        [{"slide_id": "p01", "svg_path": str(cand_p01)}],
+                        mode="svg_patch",
+                        finding_ids=["f_acc_p01"],
+                        base_export_sha256=exp_sha,
+                        origin="finding_bound",
+                    )
+                self.assertEqual(ctx_stale_rr.exception.code, "STALE_REVIEW_REPORT")
+                rr_path.write_text(orig_rr_txt, encoding="utf-8")
+
+                # origin="user_requested" succeeds with valid base_export_sha256 and enforces rework cap
+                ur1 = apply_review_patch(
+                    ws,
+                    "run_patch_bind",
+                    [{"slide_id": "p01", "svg_path": str(cand_p01)}],
+                    mode="svg_patch",
+                    base_export_sha256=exp_sha,
+                    origin="user_requested",
+                )
+                self.assertTrue(ur1["ok"])
+                self.assertEqual(ur1["rework_round"], 1)
+                ur2 = apply_review_patch(
+                    ws,
+                    "run_patch_bind",
+                    [{"slide_id": "p02", "svg_path": str(cand_p02)}],
+                    mode="svg_patch",
+                    base_export_sha256=ur1["export_sha256"],
+                    origin="user_requested",
+                )
+                self.assertTrue(ur2["ok"])
+                self.assertEqual(ur2["rework_round"], 2)
+                with self.assertRaises(EngineError) as ctx_ur_cap:
+                    apply_review_patch(
+                        ws,
+                        "run_patch_bind",
+                        [{"slide_id": "p01", "svg_path": str(cand_p01)}],
+                        mode="svg_patch",
+                        base_export_sha256=ur2["export_sha256"],
+                        origin="user_requested",
+                    )
+                self.assertEqual(ctx_ur_cap.exception.code, "REWORK_CAP_EXCEEDED")
+
+                # T-07a: svg_patch stack-top roll-forward rollback at rework_round == 2
+                rdir_svg, _, _ = self._setup_two_slide_run(ws, "run_rb_svg", confirm=True)
+                built_svg = build_pptx(ws, "run_rb_svg")
+                run_qa_gate(ws, "run_rb_svg")
+
+                svg_r1_f = ws / "rb_svg_r1.svg"
+                svg_r1_f.write_text(_valid_shape_svg(title="SVG Patch Round 1"), encoding="utf-8")
+                res_svg_1 = apply_review_patch(
+                    ws,
+                    "run_rb_svg",
+                    [{"slide_id": "p02", "svg_path": str(svg_r1_f)}],
+                    caller_op_id="op-rb-svg-1",
+                    mode="svg_patch",
+                )
+                p02_sha_after_r1 = _sha256_file(rdir_svg / "pages" / "p02" / "slide.svg")
+                exp_sha_after_r1 = res_svg_1["export_sha256"]
+
+                svg_r2_f = ws / "rb_svg_r2.svg"
+                svg_r2_f.write_text(_valid_shape_svg(title="SVG Patch Round 2"), encoding="utf-8")
+                res_svg_2 = apply_review_patch(
+                    ws,
+                    "run_rb_svg",
+                    [{"slide_id": "p02", "svg_path": str(svg_r2_f)}],
+                    caller_op_id="op-rb-svg-2",
+                    mode="svg_patch",
+                )
+                self.assertEqual(res_svg_2["rework_round"], 2)
+
+                rb_svg = rollback_review_patch(ws, "run_rb_svg", patch_id=res_svg_2["patch_id"])
+                self.assertTrue(rb_svg["ok"])
+                self.assertEqual(rb_svg["revision"], res_svg_2["revision"] + 1)
+                self.assertEqual(rb_svg["rework_round"], 2)
+                self.assertEqual(rb_svg["authoritative_mode"], "svg_authored")
+                self.assertEqual(rb_svg["export_sha256"], exp_sha_after_r1)
+                self.assertTrue(rb_svg["qa_passed"])
+                self.assertEqual(_sha256_file(rdir_svg / "pages" / "p02" / "slide.svg"), p02_sha_after_r1)
+                self.assertEqual(_sha256_file(Path(rb_svg["export_pptx"])), exp_sha_after_r1)
+                state_after_rb_svg = load_run_state(rdir_svg)
+                self.assertEqual(state_after_rb_svg["rework_round"], 2)
+                self.assertIn("apply-review-patch:op-rb-svg-1", state_after_rb_svg["op_receipts"])
+                self.assertIn("apply-review-patch:op-rb-svg-2", state_after_rb_svg["op_receipts"])
+
+                # Duplicate rollback & non-stack-top patch_id fail with STALE_PATCH_SNAPSHOT
+                for bad_pid in (res_svg_2["patch_id"], res_svg_1["patch_id"]):
+                    with self.assertRaises(EngineError) as ctx_dup:
+                        rollback_review_patch(ws, "run_rb_svg", patch_id=bad_pid)
+                    self.assertEqual(ctx_dup.exception.code, "STALE_PATCH_SNAPSHOT")
+
+                # Hitting cap -> stage == "needs_human" blocks rollback with REWORK_CAP_EXCEEDED
+                with self.assertRaises(EngineError) as ctx_hit_cap:
+                    apply_review_patch(
+                        ws,
+                        "run_rb_svg",
+                        [{"slide_id": "p02", "svg_path": str(svg_r2_f)}],
+                        mode="svg_patch",
+                    )
+                self.assertEqual(ctx_hit_cap.exception.code, "REWORK_CAP_EXCEEDED")
+                with self.assertRaises(EngineError) as ctx_rb_nh:
+                    rollback_review_patch(ws, "run_rb_svg")
+                self.assertEqual(ctx_rb_nh.exception.code, "REWORK_CAP_EXCEEDED")
+
+                # T-07b: roundtrip_patch stack-top roll-forward rollback (at rework_round == 2 and restoring svg_authored)
+                rdir_rt, _, _ = self._setup_two_slide_run(ws, "run_rb_rt", confirm=True)
+                built_rt = build_pptx(ws, "run_rb_rt")
+                orig_rt_exp_sha = built_rt["export_sha256"]
+                unpacked_1 = unpack_roundtrip(ws, "run_rb_rt", source_pptx=built_rt["output_pptx"])
+                rt_s2_txt = Path(unpacked_1["slides"][1]).read_text(encoding="utf-8")
+                rt_p1_svg = ws / "rb_rt_r1.svg"
+                rt_p1_svg.write_text(rt_s2_txt.replace("Slide Two: Detail", "Slide Two: V2"), encoding="utf-8")
+                res_rt_1 = apply_review_patch(
+                    ws,
+                    "run_rb_rt",
+                    [{"slide_number": 2, "svg_path": str(rt_p1_svg)}],
+                    caller_op_id="op-rb-rt-1",
+                    mode="roundtrip_patch",
+                    source_pptx=built_rt["output_pptx"],
+                )
+                self.assertEqual(res_rt_1["authoritative_mode"] if "authoritative_mode" in res_rt_1 else load_run_state(rdir_rt)["authoritative_mode"], "pptx_roundtrip")
+
+                unpacked_2 = unpack_roundtrip(ws, "run_rb_rt", source_pptx=res_rt_1["output_pptx"])
+                rt_s2_txt_2 = Path(unpacked_2["slides"][1]).read_text(encoding="utf-8")
+                rt_p2_svg = ws / "rb_rt_r2.svg"
+                rt_p2_svg.write_text(rt_s2_txt_2.replace("Slide Two: V2", "Slide Two: R2"), encoding="utf-8")
+                res_rt_2 = apply_review_patch(
+                    ws,
+                    "run_rb_rt",
+                    [{"slide_number": 2, "svg_path": str(rt_p2_svg)}],
+                    caller_op_id="op-rb-rt-2",
+                    mode="roundtrip_patch",
+                    source_pptx=res_rt_1["output_pptx"],
+                )
+                self.assertEqual(res_rt_2["rework_round"], 2)
+
+                # Rollback round 2 via CLI rollback-review-patch -> restores round 1 pptx_roundtrip export & qa_passed=True
+                p_cli_rb = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "ppt_expert_engine.cli",
+                        "--host-workspace",
+                        str(ws),
+                        "rollback-review-patch",
+                        "--workspace",
+                        str(ws),
+                        "--run-id",
+                        "run_rb_rt",
+                        "--patch-id",
+                        res_rt_2["patch_id"],
+                    ],
+                    cwd=PROJECT_ROOT,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(p_cli_rb.returncode, 0, msg=p_cli_rb.stderr)
+                cli_rb_json = json.loads(p_cli_rb.stdout)
+                self.assertTrue(cli_rb_json["ok"])
+                self.assertEqual(cli_rb_json["revision"], res_rt_2["revision"] + 1)
+                self.assertEqual(cli_rb_json["rework_round"], 2)
+                self.assertEqual(cli_rb_json["authoritative_mode"], "pptx_roundtrip")
+                self.assertEqual(cli_rb_json["export_sha256"], res_rt_1["export_sha256"])
+                self.assertTrue(cli_rb_json["qa_passed"])
+                state_rt_after = load_run_state(rdir_rt)
+                self.assertIn("apply-review-patch:op-rb-rt-1", state_rt_after["op_receipts"])
+                self.assertIn("apply-review-patch:op-rb-rt-2", state_rt_after["op_receipts"])
+
+                # Subsequent build_pptx advances revision -> stale rollback rejected with STALE_PATCH_SNAPSHOT
+                build_pptx(ws, "run_rb_rt")
+                with self.assertRaises(EngineError) as ctx_post_build_rb:
+                    rollback_review_patch(ws, "run_rb_rt")
+                self.assertEqual(ctx_post_build_rb.exception.code, "STALE_PATCH_SNAPSHOT")
+
+                # Also verify single roundtrip_patch rollback restores authoritative_mode back to svg_authored
+                rdir_rt_orig, _, _ = self._setup_two_slide_run(ws, "run_rb_rt_orig", confirm=True)
+                built_orig = build_pptx(ws, "run_rb_rt_orig")
+                unp_orig = unpack_roundtrip(ws, "run_rb_rt_orig", source_pptx=built_orig["output_pptx"])
+                rt_orig_patch = ws / "rb_rt_orig.svg"
+                rt_orig_patch.write_text(
+                    Path(unp_orig["slides"][1]).read_text(encoding="utf-8").replace("Slide Two: Detail", "Slide Two: V2"),
+                    encoding="utf-8",
+                )
+                res_orig_rt = apply_review_patch(
+                    ws,
+                    "run_rb_rt_orig",
+                    [{"slide_number": 2, "svg_path": str(rt_orig_patch)}],
+                    caller_op_id="op-rt-orig-1",
+                    mode="roundtrip_patch",
+                    source_pptx=built_orig["output_pptx"],
+                )
+                self.assertEqual(load_run_state(rdir_rt_orig)["authoritative_mode"], "pptx_roundtrip")
+                rb_orig = rollback_review_patch(ws, "run_rb_rt_orig", patch_id=res_orig_rt["patch_id"])
+                self.assertEqual(rb_orig["authoritative_mode"], "svg_authored")
+                self.assertEqual(rb_orig["export_sha256"], built_orig["export_sha256"])
+                self.assertTrue(rb_orig["qa_passed"])
+                self.assertEqual(rb_orig["rework_round"], 1)
+                self.assertNotIn("active_roundtrip_dir", load_run_state(rdir_rt_orig))
+
+    def test_19_astra_round1_blind_review_fixes(self) -> None:
+        from unittest.mock import patch as mock_patch
+        from ppt_expert_engine.review import CARRY_FORWARD_STATUSES
+
+        with tempfile.TemporaryDirectory() as tmp, self._pillow_renderer("pillow_mock"):
+            ws = Path(tmp)
+
+            # P1-4 constant check
+            self.assertIn("regressed", CARRY_FORWARD_STATUSES)
+
+            # P2-7: render_pptx_preview with run_id + output_dir ALWAYS writes immutable archive under .review/renders/<render_id>/
+            rdir, _, _ = self._setup_two_slide_run(ws, "run_r1_fixes", confirm=True)
+            built = build_pptx(ws, "run_r1_fixes")
+            run_qa_gate(ws, "run_r1_fixes")
+            custom_out = ws / "custom_render_out"
+            rend_a = render_pptx_preview(
+                None,
+                ws,
+                output_dir=custom_out,
+                run_id="run_r1_fixes",
+                required=True,
+                backend="pillow_mock",
+            )
+            rend_b = render_pptx_preview(
+                None,
+                ws,
+                output_dir=custom_out,
+                run_id="run_r1_fixes",
+                required=True,
+                backend="pillow_mock",
+            )
+            self.assertNotEqual(rend_a["render_id"], rend_b["render_id"])
+            self.assertIn(".review/renders/", rend_a["output_dir"])
+            self.assertIn(".review/renders/", rend_b["output_dir"])
+            self.assertTrue((rdir / ".review" / "renders" / rend_a["render_id"] / "render_report.json").is_file())
+            self.assertTrue((rdir / ".review" / "renders" / rend_b["render_id"] / "render_report.json").is_file())
+            self.assertTrue((custom_out / "render_report.json").is_file())
+
+            # P2-7 (Round 2): output_dir pointing inside .review/renders is rejected with INVALID_PATH
+            with self.assertRaises(EngineError) as ctx_bad_out:
+                render_pptx_preview(
+                    None,
+                    ws,
+                    output_dir=rdir / ".review" / "renders" / rend_a["render_id"],
+                    run_id="run_r1_fixes",
+                    required=True,
+                    backend="pillow_mock",
+                )
+            self.assertEqual(ctx_bad_out.exception.code, "INVALID_PATH")
+
+            shas = {p["page_id"]: p["png_sha256"] for p in rend_b["pages"]}
+
+            # P1-1: CLI delivery-gate rejects --allow-non-isolated
+            p_bad_flag = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "ppt_expert_engine.cli",
+                    "--host-workspace",
+                    str(ws),
+                    "delivery-gate",
+                    "--workspace",
+                    str(ws),
+                    "--run-id",
+                    "run_r1_fixes",
+                    "--allow-non-isolated",
+                ],
+                cwd=PROJECT_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_bad_flag.returncode, 0)
+
+            # P1-1 (Round 2): is_isolated=False ALWAYS caps at READY_FOR_HUMAN even if require_isolated=False
+            save_review_report(
+                ws,
+                "run_r1_fixes",
+                {
+                    "is_isolated": False,
+                    "overall_verdict": "PASS",
+                    "fatal_gates": self._passing_gates(),
+                    "five_passes": self._passing_passes(),
+                    "coverage": {"reviewed_pages": ["p01", "p02"]},
+                    "findings": [],
+                },
+                strict=True,
+            )
+            dg_non_iso = evaluate_delivery_gate(ws, "run_r1_fixes", require_isolated=False)
+            self.assertEqual(dg_non_iso["delivery_decision"], "READY_FOR_HUMAN")
+            self.assertEqual(dg_non_iso["evidence_milestone"], "REVIEW_PASS")
+
+            # P1-2: evaluate_delivery_gate verifies actual .pptx on disk against build_manifest["export_sha256"]
+            save_review_report(
+                ws,
+                "run_r1_fixes",
+                {
+                    "is_isolated": True,
+                    "overall_verdict": "PASS",
+                    "fatal_gates": self._passing_gates(),
+                    "five_passes": self._passing_passes(),
+                    "coverage": {"reviewed_pages": ["p01", "p02"]},
+                    "findings": [],
+                },
+                strict=True,
+            )
+            self.assertEqual(evaluate_delivery_gate(ws, "run_r1_fixes")["delivery_decision"], "PASS")
+            exp_path = Path(built["output_pptx"])
+            orig_exp_bytes = exp_path.read_bytes()
+            exp_path.write_bytes(orig_exp_bytes + b"tampered")
+            dg_tamper = evaluate_delivery_gate(ws, "run_r1_fixes")
+            self.assertEqual(dg_tamper["delivery_decision"], "UNVERIFIED")
+            self.assertEqual(dg_tamper["evidence_milestone"], "BUILD_READY")
+            exp_path.unlink()
+            dg_missing = evaluate_delivery_gate(ws, "run_r1_fixes")
+            self.assertEqual(dg_missing["delivery_decision"], "UNVERIFIED")
+            exp_path.write_bytes(orig_exp_bytes)
+
+            # P1-4: Receipt-based oscillation detection on accepted finding + regressed carry-forward
+            save_review_report(
+                ws,
+                "run_r1_fixes",
+                {
+                    "is_isolated": True,
+                    "overall_verdict": "NEEDS_PATCH",
+                    "fatal_gates": self._passing_gates(),
+                    "five_passes": self._passing_passes(),
+                    "coverage": {"reviewed_pages": ["p01", "p02"]},
+                    "findings": [
+                        {
+                            "finding_id": "f_acc_p02",
+                            "finding_fingerprint": "fp_acc_p02",
+                            "page_id": "p02",
+                            "category": "layout",
+                            "severity": "high",
+                            "issue": "Overlap on p02.",
+                            "decision": "accept",
+                            "reason": "Fix p02.",
+                            "evidence": {"png_sha256": shas["p02"]},
+                        },
+                        {
+                            "finding_id": "f_unpatched_p02",
+                            "finding_fingerprint": "fp_unpatched_p02",
+                            "page_id": "p02",
+                            "category": "visual_hierarchy",
+                            "severity": "medium",
+                            "issue": "Font size on p02.",
+                            "decision": "accept",
+                            "reason": "Fix font later.",
+                            "evidence": {"png_sha256": shas["p02"]},
+                        },
+                    ],
+                },
+                strict=True,
+            )
+            p02_fix = ws / "r1_fix_p02.svg"
+            p02_fix.write_text(_valid_shape_svg(title="Slide Two: Patched"), encoding="utf-8")
+            patched = apply_review_patch(
+                ws,
+                "run_r1_fixes",
+                [{"slide_id": "p02", "svg_path": str(p02_fix)}],
+                mode="svg_patch",
+                finding_ids=["f_acc_p02"],
+                base_export_sha256=built["export_sha256"],
+                origin="finding_bound",
+            )
+            rend_after_patch = render_pptx_preview(
+                None, ws, run_id="run_r1_fixes", required=True, backend="pillow_mock"
+            )
+            shas_after = {p["page_id"]: p["png_sha256"] for p in rend_after_patch["pages"]}
+
+            # P1-3: carried_forward_pages rejects mismatch against current or prior png_sha256
+            with self.assertRaises(EngineError) as ctx_cf_bad:
+                save_review_report(
+                    ws,
+                    "run_r1_fixes",
+                    {
+                        "is_isolated": True,
+                        "overall_verdict": "NEEDS_PATCH",
+                        "fatal_gates": self._passing_gates(),
+                        "five_passes": self._passing_passes(),
+                        "coverage": {
+                            "reviewed_pages": ["p02"],
+                            "carried_forward_pages": [{"page_id": "p01", "prev_png_sha256": "0" * 64}],
+                        },
+                        "findings": [],
+                    },
+                    strict=True,
+                )
+            self.assertEqual(ctx_cf_bad.exception.code, "INVALID_REVIEW_REPORT")
+
+            # P1-4 (Round 2): unpatched finding on same page p02 (f_unpatched_p02) is NOT falsely marked oscillating
+            no_osc_rep = save_review_report(
+                ws,
+                "run_r1_fixes",
+                {
+                    "is_isolated": True,
+                    "overall_verdict": "NEEDS_PATCH",
+                    "fatal_gates": self._passing_gates(),
+                    "five_passes": self._passing_passes(),
+                    "coverage": {
+                        "reviewed_pages": ["p02"],
+                        "carried_forward_pages": [{"page_id": "p01", "prev_png_sha256": shas["p01"]}],
+                    },
+                    "findings": [
+                        {
+                            "finding_id": "f_unpatched_p02_recheck",
+                            "finding_fingerprint": "fp_unpatched_p02",
+                            "page_id": "p02",
+                            "category": "visual_hierarchy",
+                            "severity": "medium",
+                            "issue": "Font size on p02.",
+                            "decision": "accept",
+                            "status": "open",
+                            "reason": "Still open, never patched.",
+                            "evidence": {"png_sha256": shas_after["p02"]},
+                        }
+                    ],
+                },
+                strict=True,
+            )
+            self.assertFalse(no_osc_rep["oscillation_detected"])
+            no_osc_doc = json.loads((rdir / "review_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(no_osc_doc["findings"][0]["status"], "open")
+
+            # Reopening fp_acc_p02 without prior status=="resolved" still triggers oscillation via receipt.json -> regressed
+            osc_rep = save_review_report(
+                ws,
+                "run_r1_fixes",
+                {
+                    "is_isolated": True,
+                    "overall_verdict": "NEEDS_PATCH",
+                    "fatal_gates": self._passing_gates(),
+                    "five_passes": self._passing_passes(),
+                    "coverage": {
+                        "reviewed_pages": ["p02"],
+                        "carried_forward_pages": [{"page_id": "p01", "prev_png_sha256": shas["p01"]}],
+                    },
+                    "findings": [
+                        {
+                            "finding_id": "f_acc_p02_reopen",
+                            "finding_fingerprint": "fp_acc_p02",
+                            "page_id": "p02",
+                            "category": "layout",
+                            "severity": "high",
+                            "issue": "Overlap recurred on p02.",
+                            "decision": "accept",
+                            "status": "open",
+                            "reason": "Still overlapping.",
+                            "evidence": {"png_sha256": shas_after["p02"]},
+                        }
+                    ],
+                },
+                strict=True,
+            )
+            self.assertTrue(osc_rep["oscillation_detected"])
+            osc_doc = json.loads((rdir / "review_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(osc_doc["findings"][0]["status"], "regressed")
+
+            # P1-4: regressed finding carries forward when omitted in next round
+            cf_reg_rep = save_review_report(
+                ws,
+                "run_r1_fixes",
+                {
+                    "is_isolated": True,
+                    "overall_verdict": "NEEDS_PATCH",
+                    "fatal_gates": self._passing_gates(),
+                    "five_passes": self._passing_passes(),
+                    "coverage": {
+                        "reviewed_pages": ["p02"],
+                        "carried_forward_pages": [{"page_id": "p01", "prev_png_sha256": shas["p01"]}],
+                    },
+                    "findings": [],
+                },
+                strict=True,
+            )
+            self.assertEqual(cf_reg_rep["carried_forward_count"], 2)
+
+            # P1-5: roundtrip_patch with explicit source_pptx and mismatched base_export_sha256 fails STALE_EXPORT_HASH
+            rdir_rt, _, _ = self._setup_two_slide_run(ws, "run_r1_rt", confirm=True)
+            built_rt = build_pptx(ws, "run_r1_rt")
+            run_qa_gate(ws, "run_r1_rt")
+            rend_rt = render_pptx_preview(
+                None, ws, run_id="run_r1_rt", required=True, backend="pillow_mock"
+            )
+            rt_shas = {p["page_id"]: p["png_sha256"] for p in rend_rt["pages"]}
+            save_review_report(
+                ws,
+                "run_r1_rt",
+                {
+                    "is_isolated": True,
+                    "overall_verdict": "NEEDS_PATCH",
+                    "fatal_gates": self._passing_gates(),
+                    "five_passes": self._passing_passes(),
+                    "coverage": {"reviewed_pages": ["p01", "p02"]},
+                    "findings": [
+                        {
+                            "finding_id": "f_rt_p02",
+                            "finding_fingerprint": "fp_rt_p02",
+                            "page_id": "p02",
+                            "category": "layout",
+                            "severity": "high",
+                            "issue": "RT layout issue on p02.",
+                            "decision": "accept",
+                            "reason": "Fix via roundtrip.",
+                            "evidence": {"png_sha256": rt_shas["p02"]},
+                        }
+                    ],
+                },
+                strict=True,
+            )
+            unp_rt = unpack_roundtrip(ws, "run_r1_rt", source_pptx=built_rt["output_pptx"])
+            rt_svg = ws / "r1_rt_p02.svg"
+            rt_svg.write_text(
+                Path(unp_rt["slides"][1]).read_text(encoding="utf-8").replace("Slide Two: Detail", "Slide Two: RT"),
+                encoding="utf-8",
+            )
+            with self.assertRaises(EngineError) as ctx_stale_rt:
+                apply_review_patch(
+                    ws,
+                    "run_r1_rt",
+                    [{"slide_number": 2, "svg_path": str(rt_svg)}],
+                    mode="roundtrip_patch",
+                    source_pptx=built_rt["output_pptx"],
+                    base_export_sha256="f" * 64,
+                    origin="user_requested",
+                )
+            self.assertEqual(ctx_stale_rt.exception.code, "STALE_EXPORT_HASH")
+
+            # P1-5 (Round 2): finding_bound + explicit stale source_pptx WITHOUT base_export_sha256 fails STALE_EXPORT_HASH
+            with self.assertRaises(EngineError) as ctx_stale_fb:
+                apply_review_patch(
+                    ws,
+                    "run_r1_rt",
+                    [{"slide_number": 2, "svg_path": str(rt_svg)}],
+                    mode="roundtrip_patch",
+                    source_pptx=built["output_pptx"],
+                    finding_ids=["f_rt_p02"],
+                    origin="finding_bound",
+                )
+            self.assertEqual(ctx_stale_fb.exception.code, "STALE_EXPORT_HASH")
+
+            # P2-6: svg_patch and roundtrip_patch restore all backed-up files if final commit fails
+            pre_bm = (rdir_rt / "build_manifest.json").read_text(encoding="utf-8")
+            pre_state = (rdir_rt / "run_state.json").read_text(encoding="utf-8")
+            with mock_patch("ppt_expert_engine.patcher._record_idempotency", side_effect=RuntimeError("simulated commit failure")):
+                with self.assertRaises(RuntimeError):
+                    apply_review_patch(
+                        ws,
+                        "run_r1_rt",
+                        [{"slide_number": 2, "svg_path": str(rt_svg)}],
+                        mode="roundtrip_patch",
+                        source_pptx=built_rt["output_pptx"],
+                        base_export_sha256=built_rt["export_sha256"],
+                        origin="user_requested",
+                    )
+            self.assertEqual((rdir_rt / "build_manifest.json").read_text(encoding="utf-8"), pre_bm)
+            self.assertEqual((rdir_rt / "run_state.json").read_text(encoding="utf-8"), pre_state)
+            self.assertFalse((rdir_rt / "review_patch_request.json").exists())
+            self.assertFalse((rdir_rt / "exports" / "run_r1_rt_patched_r1.pptx").exists())
+
+            svg_p02_fix = ws / "r1_svg_p02_fail.svg"
+            svg_p02_fix.write_text(_valid_shape_svg(title="Slide Two: Rollback"), encoding="utf-8")
+            pre_svg_p02 = (rdir_rt / "pages" / "p02" / "slide.svg").read_text(encoding="utf-8")
+            with mock_patch("ppt_expert_engine.patcher._record_idempotency", side_effect=RuntimeError("simulated svg commit failure")):
+                with self.assertRaises(RuntimeError):
+                    apply_review_patch(
+                        ws,
+                        "run_r1_rt",
+                        [{"slide_id": "p02", "svg_path": str(svg_p02_fix)}],
+                        mode="svg_patch",
+                        base_export_sha256=built_rt["export_sha256"],
+                        origin="user_requested",
+                    )
+            self.assertEqual((rdir_rt / "pages" / "p02" / "slide.svg").read_text(encoding="utf-8"), pre_svg_p02)
+            self.assertEqual((rdir_rt / "build_manifest.json").read_text(encoding="utf-8"), pre_bm)
+            self.assertEqual((rdir_rt / "run_state.json").read_text(encoding="utf-8"), pre_state)
+            self.assertFalse((rdir_rt / "review_patch_request.json").exists())
+
+            # P2-6 (Round 2): persistent write failure on run_state.json during restore still restores build_manifest.json & qa_report.json
+            from ppt_expert_engine.security import atomic_write_text as _real_atomic_write_text
+
+            pre_qa_rt = (rdir_rt / "qa_report.json").read_text(encoding="utf-8")
+
+            def _fail_run_state_write(path: Path, text: str) -> None:
+                if Path(path).resolve() == (rdir_rt / "run_state.json").resolve():
+                    raise OSError("simulated run_state.json write failure")
+                _real_atomic_write_text(path, text)
+
+            with (
+                mock_patch("ppt_expert_engine.patcher._record_idempotency", side_effect=RuntimeError("simulated commit failure")),
+                mock_patch("ppt_expert_engine.patcher.atomic_write_text", side_effect=_fail_run_state_write),
+            ):
+                with self.assertRaises(OSError):
+                    apply_review_patch(
+                        ws,
+                        "run_r1_rt",
+                        [{"slide_number": 2, "svg_path": str(rt_svg)}],
+                        mode="roundtrip_patch",
+                        source_pptx=built_rt["output_pptx"],
+                        base_export_sha256=built_rt["export_sha256"],
+                        origin="user_requested",
+                    )
+            self.assertEqual((rdir_rt / "build_manifest.json").read_text(encoding="utf-8"), pre_bm)
+            self.assertEqual((rdir_rt / "qa_report.json").read_text(encoding="utf-8"), pre_qa_rt)
+            self.assertFalse((rdir_rt / "exports" / "run_r1_rt_patched_r1.pptx").exists())
+            self.assertEqual(list((rdir_rt / ".review" / "patches").glob("*")), [])
+
+            # P1-4 (Round 2): roundtrip_patch WITHOUT finding_ids (patched_slides=["slide_02.svg"]) still triggers oscillation on p02
+            apply_review_patch(
+                ws,
+                "run_r1_rt",
+                [{"slide_number": 2, "svg_path": str(rt_svg)}],
+                mode="roundtrip_patch",
+                source_pptx=built_rt["output_pptx"],
+                base_export_sha256=built_rt["export_sha256"],
+                origin="user_requested",
+            )
+            rend_rt_after = render_pptx_preview(
+                None, ws, run_id="run_r1_rt", required=True, backend="pillow_mock"
+            )
+            rt_shas_after = {p["page_id"]: p["png_sha256"] for p in rend_rt_after["pages"]}
+            osc_rt_rep = save_review_report(
+                ws,
+                "run_r1_rt",
+                {
+                    "is_isolated": True,
+                    "overall_verdict": "NEEDS_PATCH",
+                    "fatal_gates": self._passing_gates(),
+                    "five_passes": self._passing_passes(),
+                    "coverage": {
+                        "reviewed_pages": ["p02"],
+                        "carried_forward_pages": [{"page_id": "p01", "prev_png_sha256": rt_shas["p01"]}],
+                    },
+                    "findings": [
+                        {
+                            "finding_id": "f_rt_p02_reopen",
+                            "finding_fingerprint": "fp_rt_p02",
+                            "page_id": "p02",
+                            "category": "layout",
+                            "severity": "high",
+                            "issue": "RT layout issue recurred on p02.",
+                            "decision": "accept",
+                            "status": "open",
+                            "reason": "Still broken after unlinked roundtrip patch.",
+                            "evidence": {"png_sha256": rt_shas_after["p02"]},
+                        }
+                    ],
+                },
+                strict=True,
+            )
+            self.assertTrue(osc_rt_rep["oscillation_detected"])
+            osc_rt_doc = json.loads((rdir_rt / "review_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(osc_rt_doc["findings"][0]["status"], "regressed")
 
 
 if __name__ == "__main__":
