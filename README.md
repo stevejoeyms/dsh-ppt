@@ -1,0 +1,69 @@
+# DSH Presentation Expert (`@local/ppt-expert`)
+
+DSH Presentation Expert 是一个面向 DSH 宿主的原生可编辑 PPT 生成与返工插件，基于 `ppt-master` SVG→PPTX 编译底座，结合企业模板蒸馏、多客户主题、双阶段确定性 QA、隔离对抗盲审与只读交付闸口，构建 5 步闭环交付流水线。
+
+## 核心能力
+
+1. **模板蒸馏与正交锚点 (`distill`)**：从企业 `.pptx` 提取色板、字体、版心网格与正交锚点（`anchor_a.svg` / `anchor_b.svg`），结合 `brand_compliance` 护栏避免自绘禁用 Logo。
+2. **多客户色系与 5 层规范 (`presets/` & `themes/`)**：内置 `corp-navy`、`tech-slate`、`emerald-brief` 主题及 `consulting-async` / `keynote-oral` / `explanatory` 消费模式，支持 16 个核心版式 Pattern 与 14 种定量图表路由。
+3. **单门人工确认 (`save-plan` → `confirm-plan`)**：先锁定 `out_of_scope`、论点标题与「轴先于格」结构，通过纯标题通读后再串行生成 SVG。
+4. **双阶段 QA 与强制渲染核验 (`qa-lint` / `qa-gate` / `render-preview`)**：检查 XML 安全、字体配对、边界溢出、G1–G6 红线，并强制生成逐页 PNG 与分页 Contact Sheet（无可用渲染器时 Fail-Closed）。
+5. **隔离盲审、定向返工与只读交付闸口 (`save-review-report` / `apply-review-patch` / `rollback-review-patch` / `delivery-gate`)**：支持 `accept / reject / needs_user` 结构化采纳表、单轮软缺陷上限与防震荡检测、支持局部 `svg_patch` 与外部 `.pptx` `roundtrip_patch`（未点名页字节级不动）、栈顶回滚，以及纯只读交付门禁。
+
+## 仓库结构
+
+- `plugins/ppt-expert/`：DSH Cordis 薄插件适配器（`@local/ppt-expert`，`index.js <= 250` LOC，含 `cordis.patch.yml` 与 `skills/ppt-expert/SKILL.md`）
+- `ppt_expert_engine/`：Python 引擎与 CLI（`cli.py`、`workflow.py`、`distill.py`、`compiler.py`、`qa_lint.py`、`render_preview.py`、`review.py`、`patcher.py`、`delivery.py` 等）
+- `presets/` & `themes/` & `templates/`：交付宪法、盲审规约、规则 SSOT（`review_rules.yaml`）、主题色系与蒸馏模板资产
+- `third_party/ppt-master/`：只读集成的上游 SVG→PPTX 编译底座
+- `openspec/`：OpenSpec 规格、设计与归档文档
+
+## 快速开始
+
+### 1. 初始化 Python 环境
+
+```bash
+python3 scripts/bootstrap_env.py
+```
+
+### 2. 装配到 DSH Desktop
+
+在 `~/.dsh/profiles/desktop/package.json` 中添加插件依赖并加入 `dsh.profile.bundles`：
+
+```json
+{
+  "dependencies": {
+    "@local/ppt-expert": "link:/path/to/dsh-ppt/plugins/ppt-expert"
+  },
+  "dsh": {
+    "profile": {
+      "bundles": ["@local/ppt-expert"]
+    }
+  }
+}
+```
+
+同步 Skill 到本机 DSH 目录（与 `plugins/ppt-expert/skills/ppt-expert/SKILL.md` 保持一致）：
+
+```bash
+mkdir -p ~/.dsh/skills/ppt-expert
+cp .dsh/skills/ppt-expert/SKILL.md ~/.dsh/skills/ppt-expert/SKILL.md
+```
+
+如需打包独立 `.tgz` 插件包：
+
+```bash
+mkdir -p dist
+cd plugins/ppt-expert && npm pack --pack-destination ../../dist
+```
+
+> 注：若独立安装 `.tgz` 到外部目录，请设置环境变量 `PPT_EXPERT_ENGINE_ROOT=/path/to/dsh-ppt` 指向引擎根目录。
+
+## 测试与门禁验证
+
+```bash
+.venv/bin/python3 -m unittest tests/test_presets_themes_distill.py tests/test_qa_patch_e2e.py
+node --test tests/test_plugin_contract.mjs
+.venv/bin/python3 scripts/run_gate.py --run-id verify_gate
+.venv/bin/python3 scripts/archive_check.py --require-committed .gate/verify_gate/report.json
+```
