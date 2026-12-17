@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+import yaml
+
 try:
     import fcntl
 except ImportError:  # pragma: no cover - Windows fallback
@@ -24,6 +26,7 @@ except ImportError:  # pragma: no cover - POSIX
 
 from .contracts import freeze_contract
 from .errors import EngineError
+from .vendor import run_ppt_master_script
 from .security import (
     atomic_write_json,
     atomic_write_text,
@@ -117,17 +120,65 @@ def slide_svg_sort_key(path: Path) -> tuple[int, str]:
     return (int(m.group(1)) if m else 10**9, path.name)
 
 
+_DATA_PATTERN_PREFIXES = {"P02", "P05", "P06", "P07", "P08", "P09", "P10"}
+_QUANT_VISUAL_CARRIERS = {"chart", "table", "matrix"}
+_V2_REQUIRED_SLIDE_FIELDS = (
+    "slide_id",
+    "title",
+    "pattern_id",
+    "core_message",
+    "audience_move",
+    "relationships",
+    "composition",
+    "visual_carrier",
+)
+
+
+def _load_valid_pattern_ids() -> set[str]:
+    patterns_path = project_root() / "presets" / "slide_patterns.yaml"
+    doc = yaml.safe_load(patterns_path.read_text(encoding="utf-8")) or {}
+    return {
+        str(p["id"]).strip()
+        for p in doc.get("patterns", [])
+        if isinstance(p, dict) and isinstance(p.get("id"), str) and p["id"].strip()
+    }
+
+
+def _require_nonempty_str(obj: dict[str, Any], field: str, context: str) -> str:
+    val = obj.get(field)
+    if not isinstance(val, str) or not val.strip():
+        raise EngineError("INVALID_PLAN", f"{context} requires non-empty string '{field}'.")
+    return val.strip()
+
+
 def validate_storyline_plan(plan_data: Any) -> list[dict[str, Any]]:
     if not isinstance(plan_data, dict):
         raise EngineError("INVALID_PLAN", "Plan must be a JSON object.")
+
+    schema_version = plan_data.get("plan_schema_version", "2.0")
+    if schema_version not in ("1.0", "2.0"):
+        raise EngineError("INVALID_PLAN", f"Unsupported plan_schema_version: {schema_version!r}")
+    is_v2 = schema_version == "2.0"
+
     oos = plan_data.get("out_of_scope")
-    if not isinstance(oos, list) or not any(isinstance(x, str) and x.strip() for x in oos):
+    if is_v2:
+        valid_oos = (isinstance(oos, str) and bool(oos.strip())) or (
+            isinstance(oos, list) and any(isinstance(x, str) and x.strip() for x in oos)
+        )
+    else:
+        valid_oos = isinstance(oos, list) and any(isinstance(x, str) and x.strip() for x in oos)
+    if not valid_oos:
         raise EngineError("INVALID_PLAN", "storyline_plan must include non-empty out_of_scope items.")
+
     slides = plan_data.get("slides")
     if not isinstance(slides, list) or len(slides) == 0:
         raise EngineError("INVALID_PLAN", "storyline_plan must include at least one slide.")
+
+    valid_patterns = _load_valid_pattern_ids() if is_v2 else set()
     seen_ids: set[str] = set()
+    seen_seqs: list[int] = []
     seen_facts: dict[str, tuple[float, str, str]] = {}
+
     for idx, sl in enumerate(slides):
         if not isinstance(sl, dict) or not sl.get("slide_id") or not sl.get("title"):
             raise EngineError("INVALID_PLAN", f"Slide entry #{idx} requires slide_id and title.")
@@ -135,13 +186,36 @@ def validate_storyline_plan(plan_data: Any) -> list[dict[str, Any]]:
         if sid in seen_ids:
             raise EngineError("INVALID_PLAN", f"Duplicate slide_id in plan: {sid}")
         seen_ids.add(sid)
-        if "seq" in sl:
-            seq = sl["seq"]
+
+        if is_v2 or "seq" in sl:
+            seq = sl.get("seq")
             if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
                 raise EngineError("INVALID_PLAN", f"Slide '{sid}' seq must be a positive integer.")
+            seen_seqs.append(seq)
 
-        # Quantitative evidence chain validation (when slide declares quantitative metadata)
-        is_quant = any(k in sl for k in ("data_class", "fact_ids", "evidence_refs"))
+        if is_v2:
+            for req_f in _V2_REQUIRED_SLIDE_FIELDS:
+                _require_nonempty_str(sl, req_f, f"Slide '{sid}'")
+            pid = sl["pattern_id"].strip()
+            if pid not in valid_patterns:
+                raise EngineError(
+                    "INVALID_PLAN",
+                    f"Slide '{sid}' has unknown pattern_id {pid!r}; must be one of {sorted(valid_patterns)}.",
+                )
+            vc = sl["visual_carrier"].strip()
+            pat_prefix = pid.split("_", 1)[0]
+            requires_evidence = (
+                pat_prefix in _DATA_PATTERN_PREFIXES
+                or pid in _DATA_PATTERN_PREFIXES
+                or vc in _QUANT_VISUAL_CARRIERS
+            )
+        else:
+            requires_evidence = False
+            vc = str(sl.get("visual_carrier") or "").strip()
+            pid = str(sl.get("pattern_id") or "").strip()
+
+        # Quantitative evidence chain validation (mandatory for v2 data/comparison/matrix slides, or when declared)
+        is_quant = requires_evidence or any(k in sl for k in ("data_class", "fact_ids", "evidence_refs"))
         if is_quant:
             ev_refs = sl.get("evidence_refs")
             if not isinstance(ev_refs, list) or len(ev_refs) == 0:
@@ -193,7 +267,12 @@ def validate_storyline_plan(plan_data: Any) -> list[dict[str, Any]]:
         # Matrix / Native Table Axis-Before-Grid validation
         native_tables = sl.get("native_tables")
         has_tables = isinstance(native_tables, list) and len(native_tables) > 0
-        if sl.get("pattern_id") == "P04_option_matrix" or has_tables:
+        needs_axes = (
+            pid in {"P04_option_matrix", "P06_comparison_matrix"}
+            or (is_v2 and vc == "table")
+            or has_tables
+        )
+        if needs_axes:
             axis_fields = ("row_axis", "column_axis", "claim_served", "row_granularity")
             slide_has_all = all(isinstance(sl.get(k), str) and sl[k].strip() for k in axis_fields)
             if has_tables and not slide_has_all:
@@ -211,6 +290,12 @@ def validate_storyline_plan(plan_data: Any) -> list[dict[str, Any]]:
                     "INVALID_PLAN",
                     f"Matrix/table slide '{sid}' missing axis contract fields: {', '.join(missing)}.",
                 )
+
+    if is_v2 and sorted(seen_seqs) != list(range(1, len(slides) + 1)):
+        raise EngineError(
+            "INVALID_PLAN",
+            f"Slide seq values must be contiguous starting at 1 with no duplicates or gaps; got {seen_seqs}.",
+        )
     return slides
 
 
@@ -301,11 +386,20 @@ def get_run_details(workspace_root: str | Path, run_id: str) -> dict[str, Any]:
             patches.append(_load_review_dir_json(pfile, "INVALID_PATCH_SNAPSHOT", pfile.name))
 
     gate = evaluate_delivery_gate(workspace_root, run_id)
+    bm = out.get("build_manifest")
+    if isinstance(bm, dict):
+        if "pptx_structure_mode" in bm:
+            out["pptx_structure_mode"] = bm["pptx_structure_mode"]
+        if "fallback_reason" in bm:
+            out["fallback_reason"] = bm["fallback_reason"]
     out["history"] = {"renders": renders, "reviews": reviews, "patches": patches}
     out["delivery_decision"] = gate["delivery_decision"]
     out["evidence_milestone"] = gate["evidence_milestone"]
     out["delivery_gate"] = gate
     return out
+
+
+get_run_state = get_run_details
 
 
 def resolve_active_slides(rdir: Path, state: dict[str, Any], plan_doc: dict[str, Any]) -> list[tuple[str, Path]]:
@@ -572,6 +666,45 @@ def require_confirmed_plan(
     return plan_doc
 
 
+def get_slide_brief(
+    workspace_root: str | Path,
+    run_id: str,
+    slide_id: str,
+) -> dict[str, Any]:
+    """Return a single slide's expression brief plus contract rule_pack/theme context."""
+    _validate_id(slide_id, "slide_id")
+    rdir = run_dir_for(workspace_root, run_id, create=False)
+    load_run_state(rdir)
+    contract = verify_contract_integrity(rdir)
+
+    plan_path = rdir / "storyline_plan.json"
+    if not plan_path.is_file():
+        raise EngineError("INVALID_PLAN", "storyline_plan.json does not exist.")
+    plan_doc = _load_review_dir_json(plan_path, "INVALID_PLAN", "storyline_plan.json")
+
+    slide_entry = next((s for s in plan_doc.get("slides", []) if isinstance(s, dict) and s.get("slide_id") == slide_id), None)
+    if slide_entry is None:
+        raise EngineError("UNKNOWN_SLIDE_ID", f"Slide '{slide_id}' is not in storyline_plan.json.")
+
+    theme_doc = contract.get("theme", {})
+    profile_doc = contract.get("profile", {})
+    return {
+        "ok": True,
+        "run_id": run_id,
+        "slide_id": slide_id,
+        "contract_sha256": contract["contract_sha256"],
+        "plan_schema_version": plan_doc.get("plan_schema_version", "2.0"),
+        "out_of_scope": plan_doc.get("out_of_scope"),
+        "brief": slide_entry,
+        "rule_pack": contract.get("rule_pack") or profile_doc.get("rule_pack") or {},
+        "theme": {
+            "theme_id": contract.get("theme_id") or theme_doc.get("theme_id"),
+            "effective_theme_hash": contract.get("effective_theme_hash") or theme_doc.get("effective_theme_hash"),
+            "color_slots": contract.get("color_slots") or theme_doc.get("color_slots") or {},
+        },
+    }
+
+
 def compile_slide(
     workspace_root: str | Path,
     run_id: str,
@@ -591,9 +724,36 @@ def compile_slide(
                 "Cannot call compile-slide after transitioning to pptx_roundtrip revision; use apply-review-patch --roundtrip.",
             )
 
-        declared_ids = {s["slide_id"] for s in plan_doc.get("slides", [])}
-        if slide_id not in declared_ids:
+        slides_by_id = {s["slide_id"]: s for s in plan_doc.get("slides", [])}
+        if slide_id not in slides_by_id:
             raise EngineError("UNKNOWN_SLIDE_ID", f"Slide '{slide_id}' is not in confirmed storyline_plan.json.")
+        plan_slide = slides_by_id[slide_id]
+
+        if spec_data is not None:
+            if not isinstance(spec_data, dict):
+                raise EngineError("SPEC_CONFLICT", "spec_data must be a JSON object.")
+            if "slide_id" in spec_data and spec_data["slide_id"] != slide_id:
+                raise EngineError(
+                    "SPEC_CONFLICT",
+                    f"spec.slide_id ({spec_data['slide_id']!r}) != target slide_id ({slide_id!r}).",
+                )
+            for brief_field in (
+                "pattern_id",
+                "visual_carrier",
+                "core_message",
+                "audience_move",
+                "relationships",
+                "composition",
+            ):
+                if (
+                    brief_field in spec_data
+                    and plan_slide.get(brief_field)
+                    and spec_data[brief_field] != plan_slide.get(brief_field)
+                ):
+                    raise EngineError(
+                        "SPEC_CONFLICT",
+                        f"spec.{brief_field} ({spec_data[brief_field]!r}) != confirmed plan {brief_field} ({plan_slide.get(brief_field)!r}).",
+                    )
 
         ws = Path(workspace_root).resolve()
         src_path = resolve_contained_path(svg_source, [ws, project_root()])
@@ -602,7 +762,21 @@ def compile_slide(
 
         pdir = rdir / "pages" / slide_id
         pdir.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(pdir / "slide.svg", svg_text)
+        svg_dest = pdir / "slide.svg"
+        atomic_write_text(svg_dest, svg_text)
+        if "data-pptx-replace-with" in svg_text:
+            proc = run_ppt_master_script(
+                "stamp_native_fallbacks.py",
+                [str(svg_dest), "--write"],
+                cwd=pdir,
+                check_attribution=False,
+            )
+            if proc.returncode != 0:
+                raise EngineError(
+                    "NATIVE_OBJECT_INVALID",
+                    f"stamp_native_fallbacks.py failed for '{slide_id}': {proc.stderr.strip() or proc.stdout.strip()}",
+                )
+            svg_text = svg_dest.read_text(encoding="utf-8")
         if spec_data is not None:
             atomic_write_json(pdir / "spec.json", spec_data)
         svg_sha = hashlib.sha256(svg_text.encode("utf-8")).hexdigest()

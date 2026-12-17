@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, Sequence
@@ -16,8 +17,9 @@ from .errors import EngineError
 from .patcher import apply_review_patch, rollback_review_patch, unpack_roundtrip
 from .qa_lint import lint_post_pptx, lint_pre_svgs, run_qa_gate
 from .render_preview import render_pptx_preview
-from .security import project_root, resolve_contained_path
+from .security import project_root, resolve_contained_path, resolve_writable_workspace_path
 from .theme_validator import load_and_validate_theme
+from .vendor import run_ppt_master_script
 from .workflow import (
     compile_slide,
     confirm_plan,
@@ -86,6 +88,122 @@ def _parse_finding_ids(raw: list[str] | None) -> list[str] | None:
     return ids or None
 
 
+def _parse_subcmd_and_args(
+    subcmd: str | None,
+    rest: Sequence[str],
+    valid_subcmds: tuple[str, ...],
+    cmd_name: str,
+) -> tuple[str, list[str]]:
+    args_list = list(rest)
+    if args_list and args_list[0] == "--":
+        args_list = args_list[1:]
+    if subcmd is not None:
+        return subcmd, args_list
+    if args_list and args_list[0] in valid_subcmds:
+        return args_list[0], args_list[1:]
+    raise EngineError(
+        "INVALID_ARGUMENTS",
+        f"{cmd_name} requires --subcmd {'|'.join(valid_subcmds)} (or leading subcommand).",
+    )
+
+
+def _run_recall_viz(subcmd: str, rest: list[str]) -> dict[str, Any]:
+    proc = run_ppt_master_script("visualization_recall.py", [subcmd, *rest], check_attribution=False)
+    if proc.returncode != 0:
+        raise EngineError(
+            "VIZ_RECALL_FAILED",
+            proc.stderr.strip() or proc.stdout.strip() or "visualization_recall.py failed.",
+        )
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise EngineError("VIZ_RECALL_FAILED", f"Invalid JSON from visualization_recall.py: {exc}") from exc
+    if isinstance(parsed, dict):
+        return {"ok": True, "subcmd": subcmd, **parsed}
+    return {"ok": True, "subcmd": subcmd, "data": parsed}
+
+
+_INPUT_FLAG_RE = re.compile(r"^(--?i(?:n(?:p(?:u(?:t)?)?)?)?)(?:=(.*))?$")
+
+
+def _run_preset_shape(subcmd: str, rest: list[str], allowed_roots: list[Path]) -> dict[str, Any]:
+    resolved_rest: list[str] = []
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "-":
+            raise EngineError("INVALID_ARGUMENTS", "Reading stdin '-' is forbidden for preset-shape.")
+        m = _INPUT_FLAG_RE.match(tok)
+        if m:
+            flag, eq_val = m.group(1), m.group(2)
+            if eq_val is not None:
+                if eq_val == "-":
+                    raise EngineError("INVALID_ARGUMENTS", "Reading stdin '-' is forbidden for preset-shape.")
+                in_path = resolve_contained_path(eq_val, allowed_roots)
+                resolved_rest.append(f"{flag}={in_path}")
+                i += 1
+                continue
+            if i + 1 >= len(rest) or rest[i + 1] == "-":
+                raise EngineError("INVALID_ARGUMENTS", "Reading stdin '-' is forbidden for preset-shape.")
+            in_path = resolve_contained_path(rest[i + 1], allowed_roots)
+            resolved_rest.extend([flag, str(in_path)])
+            i += 2
+            continue
+        resolved_rest.append(tok)
+        i += 1
+
+    proc = run_ppt_master_script("preset_shape_svg.py", [subcmd, *resolved_rest], check_attribution=False)
+    if proc.returncode != 0:
+        raise EngineError(
+            "PRESET_SHAPE_FAILED",
+            proc.stderr.strip() or proc.stdout.strip() or "preset_shape_svg.py failed.",
+        )
+    out = proc.stdout.strip()
+    try:
+        parsed = json.loads(out)
+        return {"ok": True, "subcmd": subcmd, "data": parsed}
+    except json.JSONDecodeError:
+        if subcmd == "list":
+            return {"ok": True, "subcmd": subcmd, "presets": [ln.strip() for ln in out.splitlines() if ln.strip()]}
+        return {"ok": True, "subcmd": subcmd, "svg": out}
+
+
+def _run_measure_text(subcmd: str, rest: list[str], ws: Path) -> dict[str, Any]:
+    if any(re.match(r"^--st(?:d(?:i(?:n)?)?)?(?:=.*)?$", tok) for tok in rest):
+        raise EngineError("INVALID_ARGUMENTS", "--stdin (or its abbreviated/assigned forms) is forbidden for measure-text.")
+    resolved_rest: list[str] = []
+    if subcmd == "calibrate":
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            if tok in ("--sample", "--role") and i + 1 < len(rest):
+                resolved_rest.extend([tok, rest[i + 1]])
+                i += 2
+                continue
+            if tok.startswith("-"):
+                resolved_rest.append(tok)
+                i += 1
+                continue
+            resolved_rest.append(str(resolve_writable_workspace_path(tok, ws)))
+            i += 1
+    else:
+        resolved_rest = list(rest)
+
+    if "--json" not in resolved_rest:
+        resolved_rest.insert(0, "--json")
+    proc = run_ppt_master_script("text_measure.py", [subcmd, *resolved_rest], check_attribution=False)
+    if proc.returncode != 0:
+        raise EngineError(
+            "TEXT_MEASURE_FAILED",
+            proc.stderr.strip() or proc.stdout.strip() or "text_measure.py failed.",
+        )
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise EngineError("TEXT_MEASURE_FAILED", f"Invalid JSON from text_measure.py: {exc}") from exc
+    return {"ok": True, "subcmd": subcmd, "data": parsed}
+
+
 class _JsonArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> None:  # noqa: D401
         raise EngineError("INVALID_ARGUMENTS", message)
@@ -145,12 +263,38 @@ def build_parser() -> argparse.ArgumentParser:
     cs.add_argument("--run-id", required=True)
     cs.add_argument("--slide-id", required=True)
     cs.add_argument("--svg", required=True)
+    cs.add_argument("--spec", default=None, help="Optional slide spec JSON path or inline JSON")
+
+    gsb = sub.add_parser("get-slide-brief", help="Read single-slide expression brief from storyline_plan.json")
+    gsb.add_argument("--workspace", required=True)
+    gsb.add_argument("--run-id", required=True)
+    gsb.add_argument("--slide-id", required=True)
+
+    rv = sub.add_parser("recall-viz", help="Recall visualization candidates or validate references via ppt-master")
+    rv.add_argument("--subcmd", choices=["recall", "validate"], default=None)
+    rv.add_argument("rest", nargs=argparse.REMAINDER)
+
+    ps = sub.add_parser("preset-shape", help="Inspect or render canonical DrawingML preset SVG shapes via ppt-master")
+    ps.add_argument("--workspace", default=".")
+    ps.add_argument("--subcmd", choices=["list", "describe", "render", "render-batch"], default=None)
+    ps.add_argument("rest", nargs=argparse.REMAINDER)
+
+    si = sub.add_parser("sync-icons", help="Copy bundled library icons into a workspace project icons/ folder")
+    si.add_argument("--workspace", required=True)
+    si.add_argument("--project-dir", required=True)
+    si.add_argument("--icons", nargs="+", required=True)
+
+    mt = sub.add_parser("measure-text", help="Measure, wrap, box, or calibrate SVG text via ppt-master")
+    mt.add_argument("--workspace", default=".")
+    mt.add_argument("--subcmd", choices=["measure", "wrap", "box", "calibrate"], default=None)
+    mt.add_argument("rest", nargs=argparse.REMAINDER)
 
     ql = sub.add_parser("qa-lint", help="Run deterministic pre-compile or post-compile QA lint")
     ql.add_argument("--stage", required=True, choices=["pre", "post"])
     ql.add_argument("--workspace", required=True)
     ql.add_argument("--run-id", required=True)
     ql.add_argument("--target", default=None, help="Optional specific SVG or PPTX path")
+    ql.add_argument("--require-6zones", action=argparse.BooleanOptionalAction, default=None, help="Override contract legacy_6zone check")
 
     bp = sub.add_parser("build-pptx", help="Compile confirmed pages into native .pptx")
     bp.add_argument("--workspace", required=True)
@@ -205,17 +349,31 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_PASSTHROUGH_COMMANDS = {"recall-viz", "preset-shape", "measure-text"}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     try:
-        args = parser.parse_args(argv)
+        args, unknown = parser.parse_known_args(argv)
+        if unknown and args.command not in _PASSTHROUGH_COMMANDS:
+            parser.error(f"unrecognized arguments: {' '.join(unknown)}")
         host_ws = getattr(args, "host_workspace", None)
         eng_root = project_root()
 
         if args.command == "list-assets":
             res = list_assets()
         elif args.command == "get-asset":
-            allowed_asset_roots = [eng_root / "presets", eng_root / "themes", eng_root / "templates"]
+            ppt_master_root = eng_root / "third_party" / "ppt-master" / "skills" / "ppt-master"
+            allowed_asset_roots = [
+                eng_root / "presets",
+                eng_root / "themes",
+                eng_root / "templates",
+                ppt_master_root / "references",
+                ppt_master_root / "templates" / "styles",
+                ppt_master_root / "templates" / "charts",
+                ppt_master_root / "templates" / "tables",
+            ]
             asset_path = resolve_contained_path(eng_root / args.path, allowed_asset_roots)
             if not asset_path.is_file():
                 raise EngineError("INVALID_PATH", f"Asset not found: {args.path}")
@@ -259,7 +417,44 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = confirm_plan(ws, args.run_id, caller_op_id=args.op_id)
         elif args.command == "compile-slide":
             ws = _resolve_workspace(args.workspace, host_ws)
-            res = compile_slide(ws, args.run_id, args.slide_id, args.svg)
+            spec_obj = _read_json_arg(args.spec, [ws, eng_root]) if args.spec else None
+            res = compile_slide(ws, args.run_id, args.slide_id, args.svg, spec_data=spec_obj)
+        elif args.command == "get-slide-brief":
+            ws = _resolve_workspace(args.workspace, host_ws)
+            from .workflow import get_slide_brief
+
+            res = get_slide_brief(ws, args.run_id, args.slide_id)
+        elif args.command == "recall-viz":
+            subcmd, rest = _parse_subcmd_and_args(
+                args.subcmd, [*unknown, *args.rest], ("recall", "validate"), "recall-viz"
+            )
+            res = _run_recall_viz(subcmd, rest)
+        elif args.command == "preset-shape":
+            ws = _resolve_workspace(args.workspace, host_ws)
+            subcmd, rest = _parse_subcmd_and_args(
+                args.subcmd, [*unknown, *args.rest], ("list", "describe", "render", "render-batch"), "preset-shape"
+            )
+            res = _run_preset_shape(subcmd, rest, [ws, eng_root])
+        elif args.command == "sync-icons":
+            ws = _resolve_workspace(args.workspace, host_ws)
+            proj_dir = resolve_writable_workspace_path(ws / args.project_dir, ws)
+            icons = [tok.strip() for raw in args.icons for tok in raw.split(",") if tok.strip()]
+            if not icons:
+                raise EngineError("INVALID_ARGUMENTS", "--icons must not be empty.")
+            proj_dir.mkdir(parents=True, exist_ok=True)
+            proc = run_ppt_master_script("icon_sync.py", [str(proj_dir), *icons], cwd=ws, check_attribution=False)
+            if proc.returncode != 0:
+                raise EngineError(
+                    "ICON_SYNC_FAILED",
+                    proc.stderr.strip() or proc.stdout.strip() or "icon_sync.py failed.",
+                )
+            res = {"ok": True, "project_dir": str(proj_dir), "icons": icons, "output": proc.stdout.strip()}
+        elif args.command == "measure-text":
+            ws = _resolve_workspace(args.workspace, host_ws)
+            subcmd, rest = _parse_subcmd_and_args(
+                args.subcmd, [*unknown, *args.rest], ("measure", "wrap", "box", "calibrate"), "measure-text"
+            )
+            res = _run_measure_text(subcmd, rest, ws)
         elif args.command == "qa-lint":
             ws = _resolve_workspace(args.workspace, host_ws)
             rdir = run_dir_for(ws, args.run_id, create=False)
@@ -278,7 +473,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     svgs = sorted((rt_dir / "authoring-svg-flat").glob("slide_*.svg"), key=slide_svg_sort_key)
                 else:
                     svgs = sorted((rdir / "pages").glob("*/slide.svg"), key=lambda p: slide_svg_sort_key(p.parent))
-                res = lint_pre_svgs(svgs, contract, run_vendor_checker=not is_rt, require_6zones=not is_rt)
+                if args.require_6zones is not None:
+                    req_6z = bool(args.require_6zones) and not is_rt
+                else:
+                    req_6z = bool(contract.get("legacy_6zone", False)) and not is_rt
+                res = lint_pre_svgs(svgs, contract, run_vendor_checker=not is_rt, require_6zones=req_6z)
                 if not res["ok"]:
                     raise EngineError("PRE_GATE_FAILED", "qa-lint --stage pre failed.", res)
             else:

@@ -85,14 +85,233 @@ def _parse_bounds(raw: str | None) -> tuple[float, float, float, float] | None:
     return vals[0], vals[1], vals[2], vals[3]
 
 
+_ALLOWED_FILTER_PRIMITIVES = frozenset({
+    "feDropShadow",
+    "feGaussianBlur",
+    "feOffset",
+    "feFlood",
+    "feComposite",
+    "feMerge",
+    "feMergeNode",
+    "feColorMatrix",
+})
+_EFFECT_FILTER_PRIMITIVES = frozenset({"feDropShadow", "feGaussianBlur"})
+_LOCAL_FILTER_URL_RE = re.compile(r"^url\(#([^)\s]+)\)$")
+_CARD_GUARDED_CARRIERS = frozenset({"chart", "flow", "topology", "table"})
+_NATIVE_REPLACE_VALUES = frozenset({"chart", "table", "native-chart"})
+
+
+def _validate_svg_filters(root: Any, page_id: str, findings: list[dict[str, Any]]) -> None:
+    """Validate <mask> (always forbidden) and <filter> against ppt-master DrawingML allowlist."""
+    filters_by_id: dict[str, Any] = {}
+    for elem in root.iter():
+        tag = elem.tag.split("}")[-1]
+        if tag.lower() == "mask":
+            findings.append(
+                {"page_id": page_id, "rule_id": "SVG_FORBIDDEN_EFFECT", "message": "Forbidden <mask> element."}
+            )
+        elif tag.lower() == "filter":
+            fid = (elem.attrib.get("id") or "").strip()
+            if fid:
+                filters_by_id[fid] = elem
+            punits = elem.attrib.get("primitiveUnits")
+            if punits not in (None, "userSpaceOnUse"):
+                findings.append(
+                    {
+                        "page_id": page_id,
+                        "rule_id": "SVG_FORBIDDEN_EFFECT",
+                        "message": f"<filter id='{fid}'> primitiveUnits={punits!r} must be 'userSpaceOnUse'.",
+                    }
+                )
+            prims = [d.tag.split("}")[-1] for d in elem.iter() if d is not elem]
+            unsupported = sorted(set(prims) - _ALLOWED_FILTER_PRIMITIVES)
+            if unsupported:
+                findings.append(
+                    {
+                        "page_id": page_id,
+                        "rule_id": "SVG_FORBIDDEN_EFFECT",
+                        "message": f"<filter id='{fid}'> uses unsupported primitive(s): {', '.join(unsupported)}.",
+                    }
+                )
+            eff = [p for p in prims if p in _EFFECT_FILTER_PRIMITIVES]
+            if not eff or len(eff) > 1:
+                findings.append(
+                    {
+                        "page_id": page_id,
+                        "rule_id": "SVG_FORBIDDEN_EFFECT",
+                        "message": f"<filter id='{fid}'> must contain exactly one feDropShadow or feGaussianBlur.",
+                    }
+                )
+
+    for elem in root.iter():
+        raw_filter = elem.attrib.get("filter")
+        if raw_filter is None:
+            continue
+        m = _LOCAL_FILTER_URL_RE.match(raw_filter.strip())
+        if not m or m.group(1) not in filters_by_id:
+            findings.append(
+                {
+                    "page_id": page_id,
+                    "rule_id": "SVG_FORBIDDEN_EFFECT",
+                    "message": f"Invalid or external filter reference {raw_filter!r}; must reference local <filter id='...'>.",
+                }
+            )
+
+
+def _canvas_area(root: Any) -> float:
+    vb = (root.attrib.get("viewBox") or "").strip()
+    if vb:
+        parts = [p for p in re.split(r"[\s,]+", vb) if p]
+        if len(parts) == 4:
+            try:
+                w = float(parts[2])
+                h = float(parts[3])
+                if math.isfinite(w) and math.isfinite(h) and w > 0 and h > 0:
+                    return w * h
+            except ValueError:
+                pass
+    w = _parse_px(root.attrib.get("width"), 1920.0) or 1920.0
+    h = _parse_px(root.attrib.get("height"), 1080.0) or 1080.0
+    return max(1.0, w * h)
+
+
+_STAGED_SVG_NAME_RE = re.compile(r"^\d+_([A-Za-z0-9_-]+)\.svg$")
+
+
+def _load_slide_visual_carrier(svg_path: Path, page_id: str, plan_cache: dict[Path, dict[str, str]]) -> str | None:
+    if svg_path.name == "slide.svg" and svg_path.parent.parent.name == "pages":
+        rdir = svg_path.parent.parent.parent
+        slide_id = svg_path.parent.name or page_id
+    elif svg_path.parent.name == "svg_output" and (
+        svg_path.parent.parent.name == "staging" or svg_path.parent.parent.name.startswith(".build_staging.")
+    ):
+        m = _STAGED_SVG_NAME_RE.match(svg_path.name)
+        if not m:
+            return None
+        rdir = svg_path.parent.parent.parent
+        slide_id = m.group(1)
+    else:
+        return None
+    if rdir not in plan_cache:
+        mapping: dict[str, str] = {}
+        plan_path = rdir / "storyline_plan.json"
+        if plan_path.is_file():
+            try:
+                plan_doc = json.loads(plan_path.read_text(encoding="utf-8"))
+                for sl in plan_doc.get("slides", []):
+                    if isinstance(sl, dict) and sl.get("slide_id") and sl.get("visual_carrier"):
+                        mapping[str(sl["slide_id"])] = str(sl["visual_carrier"]).strip().lower()
+            except Exception:
+                pass
+        plan_cache[rdir] = mapping
+    return plan_cache[rdir].get(slide_id)
+
+
+def _check_carrier_degradation(
+    root: Any,
+    page_id: str,
+    visual_carrier: str | None,
+    findings: list[dict[str, Any]],
+) -> None:
+    if not visual_carrier or visual_carrier not in _CARD_GUARDED_CARRIERS:
+        return
+    c_area = _canvas_area(root)
+    has_native_marker = False
+    has_data_or_flow = False
+    axis_line_count = 0
+    card_rect_count = 0
+    rects_info: list[tuple[float, float, float, float, float, float, int]] = []
+    text_points: list[tuple[float, float]] = []
+
+    def _walk(node: Any, in_defs: bool) -> None:
+        nonlocal has_native_marker, has_data_or_flow, axis_line_count, card_rect_count
+        if (node.attrib.get("data-pptx-layer") or "").strip().lower() in {"master", "layout"}:
+            return
+        tag = node.tag.split("}")[-1].lower()
+        now_in_defs = in_defs or tag in {"defs", "clippath", "mask", "pattern", "marker", "symbol"}
+        if now_in_defs:
+            return
+        replace_with = (node.attrib.get("data-pptx-replace-with") or "").strip().lower()
+        if replace_with in _NATIVE_REPLACE_VALUES or tag == "table":
+            has_native_marker = True
+        if tag in {"path", "polyline", "polygon", "circle"}:
+            has_data_or_flow = True
+        elif tag in {"text", "tspan"}:
+            tx = _parse_px(node.attrib.get("x"))
+            ty = _parse_px(node.attrib.get("y"))
+            if tx is not None and ty is not None:
+                text_points.append((tx, ty))
+        elif tag == "line":
+            x1 = _parse_px(node.attrib.get("x1"))
+            y1 = _parse_px(node.attrib.get("y1"))
+            x2 = _parse_px(node.attrib.get("x2"))
+            y2 = _parse_px(node.attrib.get("y2"))
+            if x1 is not None and y1 is not None and x2 is not None and y2 is not None:
+                dx = abs(x2 - x1)
+                dy = abs(y2 - y1)
+                if (dx >= 120.0 and dy <= 2.0) or (dy >= 120.0 and dx <= 2.0):
+                    axis_line_count += 1
+        elif tag == "rect":
+            rw = _parse_px(node.attrib.get("width"), 0.0) or 0.0
+            rh = _parse_px(node.attrib.get("height"), 0.0) or 0.0
+            area = rw * rh
+            if area >= 0.85 * c_area:
+                return
+            if rw >= 80.0 and rh >= 60.0:
+                card_rect_count += 1
+            rx0 = _parse_px(node.attrib.get("x"), 0.0) or 0.0
+            ry0 = _parse_px(node.attrib.get("y"), 0.0) or 0.0
+            rx = _parse_px(node.attrib.get("rx"), 0.0) or 0.0
+            ry = _parse_px(node.attrib.get("ry"), 0.0) or 0.0
+            nested_text_count = sum(
+                1 for d in node.iter() if d is not node and d.tag.split("}")[-1].lower() in {"text", "tspan"}
+            )
+            rects_info.append((rx0, ry0, rw, rh, rx, ry, nested_text_count))
+        for child in node:
+            _walk(child, now_in_defs)
+
+    _walk(root, False)
+    if not has_native_marker and not has_data_or_flow and visual_carrier == "chart":
+        bar_candidates = [
+            (rw, rh)
+            for rx0, ry0, rw, rh, rx, ry, nested_text_count in rects_info
+            if rw > 0.0
+            and rh > 0.0
+            and rx < 6.0
+            and ry < 6.0
+            and nested_text_count < 2
+            and sum(1 for tx, ty in text_points if rx0 <= tx <= rx0 + rw and ry0 <= ty <= ry0 + rh) < 2
+        ]
+        if len(bar_candidates) >= 4:
+            narrow_count = sum(1 for rw, _ in bar_candidates if rw < 140.0)
+            distinct_heights = len({round(rh, 1) for _, rh in bar_candidates})
+            if narrow_count >= 4 or (axis_line_count >= 1 and distinct_heights >= 2):
+                has_data_or_flow = True
+    if not has_native_marker and not has_data_or_flow and card_rect_count >= 2:
+        findings.append(
+            {
+                "page_id": page_id,
+                "rule_id": "CARRIER_DEGRADATION_CARDS",
+                "message": (
+                    f"Slide '{page_id}' declares visual_carrier='{visual_carrier}' "
+                    f"but rendered {card_rect_count} card <rect>s without native chart/table markers or data/flow primitives."
+                ),
+            }
+        )
+
+
 def lint_pre_svgs(
     svg_paths: list[Path],
     contract: dict[str, Any],
     run_vendor_checker: bool = True,
-    require_6zones: bool = True,
+    require_6zones: bool | None = None,
 ) -> dict[str, Any]:
     """Run deterministic pre-compile checks on SVG files."""
+    if require_6zones is None:
+        require_6zones = bool(contract.get("legacy_6zone") is True)
     findings: list[dict[str, Any]] = []
+    carriers_diagnostic: dict[str, Any] = {}
+    plan_cache: dict[Path, dict[str, str]] = {}
     zones_6 = contract.get("zones_6", {})
     zone_id_map = {
         "zone_nav_bar": "nav_bar",
@@ -107,7 +326,7 @@ def lint_pre_svgs(
 
     if not svg_paths:
         findings.append({"page_id": "deck", "rule_id": "EMPTY_SVG_COLLECTION", "message": "No SVG slides provided."})
-        return {"ok": False, "stage": "pre", "findings": findings}
+        return {"ok": False, "stage": "pre", "findings": findings, "carriers_diagnostic": carriers_diagnostic}
 
     for svg_path in svg_paths:
         page_id = svg_path.parent.name if svg_path.name == "slide.svg" else svg_path.stem
@@ -118,14 +337,18 @@ def lint_pre_svgs(
             findings.append({"page_id": page_id, "rule_id": exc.code, "message": exc.message})
             continue
 
-        # 1. Forbidden <filter> / <mask>
+        # 1. Validated <filter> allowlist & forbidden <mask>
+        _validate_svg_filters(root, page_id, findings)
+        _check_carrier_degradation(
+            root,
+            page_id,
+            _load_slide_visual_carrier(svg_path, page_id, plan_cache),
+            findings,
+        )
+
         seen_zones: set[str] = set()
         for elem in root.iter():
             tag = elem.tag.split("}")[-1].lower()
-            if tag in {"filter", "mask"}:
-                findings.append(
-                    {"page_id": page_id, "rule_id": "SVG_FORBIDDEN_EFFECT", "message": f"Forbidden <{tag}> element."}
-                )
 
             # 2. G6 placeholder hygiene
             if tag in {"text", "tspan"}:
@@ -150,7 +373,7 @@ def lint_pre_svgs(
                     }
                 )
             eid = elem.attrib.get("id", "")
-            if eid in zone_id_map:
+            if require_6zones and eid in zone_id_map:
                 seen_zones.add(eid)
                 zkey = zone_id_map[eid]
                 expected = zones_6.get(zkey)
@@ -384,22 +607,37 @@ def lint_pre_svgs(
         with tempfile.TemporaryDirectory() as vtmp:
             vtmp_path = Path(vtmp)
             for sp in svg_paths:
+                page_id = sp.parent.name if sp.name == "slide.svg" else sp.stem
                 proc = run_ppt_master_script(
                     "svg_quality_checker.py",
                     [str(sp), "--canonical-authoring", "--stage", "final", "--json"],
                     cwd=vtmp_path,
                     check_attribution=False,
                 )
+                try:
+                    qc_json = json.loads(proc.stdout) if proc.stdout.strip().startswith("{") else {}
+                except Exception:
+                    qc_json = {}
+                receipt = qc_json.get("carrier_receipt")
+                if receipt is None and isinstance(qc_json.get("files"), list) and qc_json["files"]:
+                    receipt = (qc_json["files"][0].get("info") or {}).get("carrier_receipt")
+                if receipt is not None:
+                    carriers_diagnostic[page_id] = receipt
                 if proc.returncode != 0:
                     findings.append(
                         {
-                            "page_id": sp.parent.name if sp.name == "slide.svg" else sp.stem,
+                            "page_id": page_id,
                             "rule_id": "PPT_MASTER_SVG_CHECK",
                             "message": proc.stdout.strip()[-300:] or proc.stderr.strip()[-300:],
                         }
                     )
 
-    return {"ok": len(findings) == 0, "stage": "pre", "findings": findings}
+    return {
+        "ok": len(findings) == 0,
+        "stage": "pre",
+        "findings": findings,
+        "carriers_diagnostic": carriers_diagnostic,
+    }
 
 
 def lint_post_pptx(pptx_path: Path, expected_slide_count: int | None = None) -> dict[str, Any]:
@@ -651,7 +889,12 @@ def run_qa_gate(
 
         svg_paths = [sp for _, sp in active_slides]
         is_rt = manifest.get("authoritative_mode") == "pptx_roundtrip"
-        pre_res = lint_pre_svgs(svg_paths, contract, run_vendor_checker=not is_rt, require_6zones=not is_rt)
+        pre_res = lint_pre_svgs(
+            svg_paths,
+            contract,
+            run_vendor_checker=not is_rt,
+            require_6zones=(not is_rt) and bool(contract.get("legacy_6zone") is True),
+        )
         if is_rt and state.get("active_roundtrip_dir"):
             qc_rt = run_ppt_master_script(
                 "svg_quality_checker.py",
@@ -698,6 +941,7 @@ def run_qa_gate(
             "status": status,
             "pre_gate": pre_res,
             "post_gate": post_res,
+            "carriers_diagnostic": pre_res.get("carriers_diagnostic", {}),
             "findings": all_findings,
         }
         if commit:

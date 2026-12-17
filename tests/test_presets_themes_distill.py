@@ -736,6 +736,217 @@ class TestPresetsThemesDistill(unittest.TestCase):
                     validate_theme_dict(bad_theme)
                 self.assertEqual(ctx.exception.code, "THEME_VALIDATION_FAILED")
 
+    # ------------------------------------------------------------------
+    # 11. AC-28: consulting-async rule_pack & fail-closed override validation
+    # ------------------------------------------------------------------
+    def test_11_v4_rule_pack_and_override_validation(self) -> None:
+        contract_out = self.ws / "design_contract_ac28.json"
+        freeze_contract(
+            "corp-default",
+            theme_id="corp-navy",
+            preset_id="consulting-async",
+            output_path=contract_out,
+            workspace_root=self.ws,
+        )
+        contract = json.loads(contract_out.read_text(encoding="utf-8"))
+        rule_pack = contract.get("rule_pack") or contract.get("profile", {}).get("rule_pack") or {}
+        self.assertEqual(rule_pack.get("style_ref"), "mbb-consulting")
+        self.assertEqual(rule_pack.get("visual_style_ref"), "swiss-minimal")
+
+        invalid_rp_cases: list[tuple[str, object, str]] = [
+            ("rule_pack_not_dict", {"rule_pack": "mbb-consulting"}, "INVALID_PRESET_OVERRIDE"),
+            ("rule_pack_unknown_key", {"rule_pack": {"unknown_key": "foo"}}, "INVALID_PRESET_OVERRIDE"),
+            ("rule_pack_invalid_style_ref", {"rule_pack": {"style_ref": "nonexistent-style"}}, "INVALID_PRESET_OVERRIDE"),
+            ("rule_pack_l1_key", {"rule_pack": {"allow_3d_charts": True}}, "L1_OVERRIDE_FORBIDDEN"),
+            ("rule_pack_nested_l1", {"rule_pack": {"l1": {"allow_3d_charts": True}}}, "L1_OVERRIDE_FORBIDDEN"),
+        ]
+        for label, payload, expected_code in invalid_rp_cases:
+            with self.subTest(case=label):
+                override_file = self.ws / f"rp_override_{label}.yaml"
+                override_file.write_text(yaml.safe_dump(payload), encoding="utf-8")
+                with self.assertRaises(EngineError) as ctx:
+                    freeze_contract(
+                        "corp-default",
+                        theme_id="corp-navy",
+                        preset_id="consulting-async",
+                        override_path=override_file,
+                        output_path=self.ws / f"contract_{label}.json",
+                        workspace_root=self.ws,
+                    )
+                self.assertEqual(ctx.exception.code, expected_code)
+
+    # ------------------------------------------------------------------
+    # 12. AC-29/AC-30: v2 distillation artifacts, native_theme, and Theme->Brand projection
+    # ------------------------------------------------------------------
+    def test_12_v2_distill_native_theme_and_brand_projection(self) -> None:
+        templates_dir = self._isolated_templates_dir()
+        src_pptx = _build_fixture_pptx(self.ws / "v2_native.pptx")
+        res = distill_template(src_pptx, alias="v2-native", allowed_roots=[self.ws])
+        self.assertTrue(res["ok"])
+
+        tdir = templates_dir / "v2-native"
+        self.assertTrue((tdir / "design_spec.md").is_file())
+        self.assertTrue((tdir / "spec_lock.md").is_file())
+        self.assertTrue((tdir / "native_theme.json").is_file())
+        self.assertTrue((tdir / "analysis" / "native_structure.json").is_file())
+        self.assertTrue((tdir / "templates").is_dir())
+
+        tokens = json.loads((tdir / "tokens.json").read_text(encoding="utf-8"))
+        self.assertEqual(tokens.get("tokens_schema_version"), "2.0")
+        self.assertEqual(tokens.get("default_theme"), "template-native")
+        reg = yaml.safe_load((templates_dir / "template_registry.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(reg["templates"]["v2-native"]["default_theme"], "template-native")
+        hashes = reg["templates"]["v2-native"]["asset_hashes"]
+        for k in ("design_spec_sha256", "spec_lock_sha256", "native_theme_sha256"):
+            self.assertIn(k, hashes)
+            self.assertEqual(tokens["asset_hashes"][k], hashes[k])
+
+        # De-cardified anchors & policy.yaml
+        self.assertNotIn('rx="8"', (tdir / "anchors" / "anchor_a.svg").read_text(encoding="utf-8"))
+        self.assertNotIn('rx="8"', (tdir / "anchors" / "anchor_b.svg").read_text(encoding="utf-8"))
+        policy_doc = yaml.safe_load((tdir / "anchors" / "policy.yaml").read_text(encoding="utf-8"))
+        self.assertNotIn("card_border_and_padding_rhythm", policy_doc["inherit_whitelist"])
+
+        # Freeze WITHOUT explicit theme_id defaults to template-native
+        default_out = self.ws / "contract_default.json"
+        freeze_contract(
+            "v2-native",
+            preset_id="consulting-async",
+            output_path=default_out,
+            workspace_root=self.ws,
+        )
+        c_default = json.loads(default_out.read_text(encoding="utf-8"))
+        self.assertEqual(c_default["theme_id"], "template-native")
+
+        # Freeze with explicit template-native
+        native_out = self.ws / "contract_native.json"
+        freeze_contract(
+            "v2-native",
+            theme_id="template-native",
+            preset_id="consulting-async",
+            output_path=native_out,
+            workspace_root=self.ws,
+        )
+        c_native = json.loads(native_out.read_text(encoding="utf-8"))
+        self.assertEqual(c_native["theme_id"], "template-native")
+        self.assertEqual(c_native["design_spec_sha256"], hashes["design_spec_sha256"])
+        self.assertEqual(c_native["spec_lock_sha256"], hashes["spec_lock_sha256"])
+        self.assertEqual(c_native["brand_projection"]["template_shell"]["color_source"], "template-native")
+        self.assertFalse(c_native["brand_projection"]["template_shell"]["theme_override_applied"])
+        self.assertEqual(c_native["brand_projection"]["rule_pack"]["style_ref"], "mbb-consulting")
+
+        # Explicit --theme corp-navy overrides color_slots while preserving template shell
+        override_out = self.ws / "contract_override.json"
+        freeze_contract(
+            "v2-native",
+            theme_id="corp-navy",
+            preset_id="consulting-async",
+            output_path=override_out,
+            workspace_root=self.ws,
+        )
+        c_override = json.loads(override_out.read_text(encoding="utf-8"))
+        self.assertEqual(c_override["theme_id"], "corp-navy")
+        self.assertTrue(c_override["brand_projection"]["template_shell"]["theme_override_applied"])
+        self.assertNotEqual(c_native["contract_sha256"], c_override["contract_sha256"])
+
+        # Tampering spec_lock.md fails closed with TEMPLATE_CORRUPT
+        (tdir / "spec_lock.md").write_text("# tampered\n", encoding="utf-8")
+        with self.assertRaises(EngineError) as ctx_tamper:
+            freeze_contract(
+                "v2-native",
+                theme_id="corp-navy",
+                preset_id="consulting-async",
+                output_path=self.ws / "contract_tampered.json",
+                workspace_root=self.ws,
+            )
+        self.assertEqual(ctx_tamper.exception.code, "TEMPLATE_CORRUPT")
+
+    # ------------------------------------------------------------------
+    # 13. M1: Low-contrast native PPTX palette fails template-native, succeeds with explicit --theme
+    # ------------------------------------------------------------------
+    def test_13_m1_low_contrast_native_theme_fails_but_explicit_theme_succeeds(self) -> None:
+        templates_dir = self._isolated_templates_dir()
+        base_pptx = _build_fixture_pptx(self.ws / "base_low_contrast.pptx")
+        low_contrast_pptx = self.ws / "low_contrast.pptx"
+        with zipfile.ZipFile(base_pptx, "r") as zin, zipfile.ZipFile(low_contrast_pptx, "w") as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                if item.filename == "ppt/theme/theme1.xml":
+                    text = data.decode("utf-8")
+                    # Force dk1 (text_primary) to light gray #E5E7EB against lt1 #FFFFFF -> low WCAG contrast
+                    import re as _re
+                    text = _re.sub(
+                        r"<a:dk1>.*?</a:dk1>",
+                        '<a:dk1><a:srgbClr val="E5E7EB"/></a:dk1>',
+                        text,
+                        flags=_re.DOTALL,
+                    )
+                    text = _re.sub(
+                        r"<a:lt1>.*?</a:lt1>",
+                        '<a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>',
+                        text,
+                        flags=_re.DOTALL,
+                    )
+                    data = text.encode("utf-8")
+                zout.writestr(item, data)
+
+        distill_res = distill_template(low_contrast_pptx, alias="low-contrast-tpl", allowed_roots=[self.ws])
+        self.assertTrue(distill_res["ok"])
+
+        with self.assertRaises(EngineError) as ctx:
+            freeze_contract(
+                "low-contrast-tpl",
+                preset_id="consulting-async",
+                output_path=self.ws / "contract_low_native.json",
+                workspace_root=self.ws,
+            )
+        self.assertEqual(ctx.exception.code, "THEME_VALIDATION_FAILED")
+
+        # Budget-violating native PPTX (large non-neutral accent fill) also fails default template-native
+        from pptx import Presentation as _PptxPres
+        from pptx.dml.color import RGBColor as _RGBColor
+        from pptx.enum.shapes import MSO_SHAPE as _MSO_SHAPE
+        from pptx.util import Inches as _Inches
+
+        budget_prs = _PptxPres()
+        budget_prs.slide_width = _Inches(13.333)
+        budget_prs.slide_height = _Inches(7.5)
+        b_slide = budget_prs.slides.add_slide(budget_prs.slide_layouts[6])
+        big_rect = b_slide.shapes.add_shape(_MSO_SHAPE.RECTANGLE, _Inches(0.5), _Inches(0.5), _Inches(10.0), _Inches(5.0))
+        big_rect.fill.solid()
+        big_rect.fill.fore_color.rgb = _RGBColor(0x1B, 0x4B, 0x8A)
+        budget_pptx = self.ws / "budget_violating.pptx"
+        budget_prs.save(str(budget_pptx))
+
+        distill_budget = distill_template(budget_pptx, alias="budget-violate-tpl", allowed_roots=[self.ws])
+        self.assertTrue(distill_budget["ok"])
+        native_theme_doc = json.loads((templates_dir / "budget-violate-tpl" / "native_theme.json").read_text(encoding="utf-8"))
+        self.assertGreater(native_theme_doc["budget_ratio"]["accent"], 10)
+        self.assertLess(native_theme_doc["budget_ratio"]["bg_neutral"], 75)
+        with self.assertRaises(EngineError) as ctx_budget:
+            freeze_contract(
+                "budget-violate-tpl",
+                preset_id="consulting-async",
+                output_path=self.ws / "contract_budget_native.json",
+                workspace_root=self.ws,
+            )
+        self.assertEqual(ctx_budget.exception.code, "THEME_VALIDATION_FAILED")
+
+        explicit_out = self.ws / "contract_low_explicit.json"
+        res_explicit = freeze_contract(
+            "low-contrast-tpl",
+            theme_id="corp-navy",
+            preset_id="consulting-async",
+            output_path=explicit_out,
+            workspace_root=self.ws,
+        )
+        self.assertTrue(res_explicit["ok"])
+        contract = json.loads(explicit_out.read_text(encoding="utf-8"))
+        self.assertEqual(contract["theme_id"], "corp-navy")
+        self.assertTrue(contract["brand_projection"]["template_shell"]["theme_override_applied"])
+        self.assertEqual(contract["brand_projection"]["template_shell"]["color_source"], "explicit_theme")
+        self.assertNotEqual(contract["brand_projection"]["brand"]["text_primary"], "#E5E7EB")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

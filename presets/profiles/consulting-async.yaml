@@ -20,6 +20,11 @@ max_rework_rounds: 2
 require_caliber_and_source: true
 require_status_badge_when_draft: true
 
+rule_pack:
+  style_ref: mbb-consulting
+  visual_style_ref: swiss-minimal
+  layout_mode: structured_when_template
+
 override_bounds:
   whitespace_min: [0.15, 0.35]
   whitespace_max: [0.20, 0.50]

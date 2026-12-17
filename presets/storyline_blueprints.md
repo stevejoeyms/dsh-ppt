@@ -17,7 +17,9 @@
 - **脚注带**：固定顺序 `无编号说明 → 编号脚注 1. → Source: 数据来源`。
 - **状态标签**：右上角显性标注 `Draft` / `Illustrative` / `非穷尽` / `估算`。
 
-## 4. 防模板污染与「轴先于格」表格契约
-- **禁止示例标题污染（Anti-Example-Title）**：模板 `anchors/` 仅承担字号、位置、行数与 6 区网格的几何参考职责；**严禁继承**示例中的英文/中性标题措辞、话题标签式标题（如“现状与课题”）或固定卡片数量；先定底层信息关系，再选 Pattern。
+## 4. 防模板污染、单页表达简报与「轴先于格」表格契约
+- **禁止示例标题污染（Anti-Example-Title）**：模板 `anchors/` 仅承担字号、位置、行数与可选 6 区网格的几何参考职责；**严禁继承**示例中的英文/中性标题措辞、话题标签式标题（如“现状与课题”）或固定方格卡片数量；先定底层信息关系，再选 Pattern 与视觉载体。
+- **单页表达简报（`plan_schema_version: "2.0"` 默认）**：每页规划 **MUST** 显式声明 `pattern_id`（16 种模式之一）、`core_message`（核心主张）、`audience_move`（受众认知迁移）、`relationships`（信息关系）、`composition`（版式构成）与 `visual_carrier`（视觉载体：`chart` / `table` / `matrix` / `flow` / `topology` / `columns` / `text_split` 等）；严禁将 `chart`/`flow`/`topology`/`table` 页面退化为纯方格卡片阵列。
+- **多样化非卡片视觉载体**：优先使用原生图表（`data-pptx-replace-with="chart"` + `tier1-tier3`）、原生降噪表（`data-pptx-replace-with="table"`）、拓扑/流程图（`path`/`line`/连接语义）与白底细线分栏（`mbb-consulting` + `swiss-minimal`）。
 - **一页一核心主张**：论证页仅保留 1 个核心主张，其余内容均承担证据、对比或解释职责，且标题脱离正文仍可独立理解（`explanatory` 档案的功能/说明页除外）。
 - **表格与矩阵「轴先于格」（Axis-Before-Grid）**：凡采用 `P04_option_matrix` 或原生表格的页面，规划阶段 **MUST** 先明确 `row_axis`（每行属同一集合）、`column_axis`（每列服务于当前主张）、`claim_served` 与 `row_granularity`（主体/指标/抽象层级一致）；查数优先用表，趋势/构成优先用图。

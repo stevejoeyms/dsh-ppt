@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import posixpath
+import re
 import shutil
 import uuid
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from typing import Any
 
+from pptx import Presentation
+from pptx.enum.dml import MSO_COLOR_TYPE, MSO_FILL
+from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+from .distill import resolve_template_dir
 from .errors import EngineError
 from .qa_lint import lint_pre_svgs
 from .security import (
@@ -36,7 +44,49 @@ from .workflow import (
 )
 
 
-def _synthesize_spec_lock(contract: dict[str, Any], primary_language: str = "zh-CN") -> str:
+_SVG_NS = "http://www.w3.org/2000/svg"
+_XLINK_NS = "http://www.w3.org/1999/xlink"
+_LOCK_ROW_RE = re.compile(r"^-\s+([^:]+):\s*(.*)$")
+_PATH_TOKEN_RE = re.compile(r"[A-Za-z]|[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?")
+_STRIP_ROUNDTRIP_ATTRS = frozenset({
+    "data-pptx-object",
+    "data-pptx-shape-id",
+    "data-pptx-shape-scope",
+    "data-pptx-frame",
+    "data-pptx-shape-name",
+    "data-name",
+    "data-pptx-prst",
+    "data-pptx-preview-sha256",
+    "data-pptx-part",
+    "data-pptx-placeholder-local-geometry",
+    "data-ph-type",
+    "visibility",
+    "pointer-events",
+    "data-pptx-text-baseline",
+})
+
+
+def _resolve_structure_mode(contract: dict[str, Any]) -> tuple[str, str | None, Path]:
+    """Determine compilation structure mode (structured vs flat) and explicit fallback_reason."""
+    tdir = resolve_template_dir(contract["template_alias"])
+    layout_mode = str((contract.get("rule_pack") or {}).get("layout_mode") or "").strip().lower()
+    has_structured_specs = (
+        (tdir / "design_spec.md").is_file()
+        and (tdir / "spec_lock.md").is_file()
+        and (tdir / "layout_catalog.yaml").is_file()
+    )
+    if layout_mode == "flat":
+        return "flat", "legacy_flat_mode", tdir
+    if not has_structured_specs:
+        return "flat", "missing_structured_template_specs", tdir
+    return "structured", None, tdir
+
+
+def _spec_lock_common_sections(
+    contract: dict[str, Any],
+    primary_language: str,
+    deck_title: str = "Executive Presentation",
+) -> str:
     w = contract["canvas"]["width_px"]
     h = contract["canvas"]["height_px"]
     typo = contract["typography"]
@@ -48,13 +98,11 @@ def _synthesize_spec_lock(contract: dict[str, Any], primary_language: str = "zh-
     title_px = round(max(24, body_pt + 10) / 0.75)
     sub_px = round(max(12, body_pt - 2) / 0.75)
     foot_px = round(max(10, body_pt - 4) / 0.75)
-    return f"""# Spec Lock ({contract['template_alias']} / {contract['theme_id']})
-
-## communication
+    return f"""## communication
 - primary_language: {primary_language}
-
-## pptx_structure
-- mode: flat
+- audience: Executive Stakeholders
+- objective: Present structured evidence with clear takeaway and visual hierarchy.
+- core_message: {deck_title}
 
 ## canvas
 - format: 16:9
@@ -75,7 +123,546 @@ def _synthesize_spec_lock(contract: dict[str, Any], primary_language: str = "zh-
 - text: {colors['text_primary']}
 - text_secondary: {colors['text_muted']}
 - primary: {colors['accent']}
-- accent: {colors['accent']}
+- accent: {colors['accent']}"""
+
+
+def _build_flat_spec_lock(
+    contract: dict[str, Any],
+    primary_language: str = "zh-CN",
+    deck_title: str = "Executive Presentation",
+) -> str:
+    common = _spec_lock_common_sections(contract, primary_language, deck_title=deck_title)
+    return f"""# Spec Lock ({contract['template_alias']} / {contract['theme_id']})
+
+{common}
+
+## pptx_structure
+- mode: flat
+"""
+
+
+def _collect_slide_native_marker_keys(svg_path: Path) -> list[str]:
+    root = parse_xml_safe(svg_path.read_text(encoding="utf-8"))
+    keys: list[str] = []
+    for elem in root.iter():
+        val = (elem.attrib.get("data-pptx-replace-with") or "").strip().lower()
+        if val in {"chart", "table"}:
+            key = (elem.attrib.get("id") or "").strip()
+            if not key:
+                meta_raw = elem.attrib.get("data-pptx-chart") or elem.attrib.get("data-pptx-table") or ""
+                if meta_raw:
+                    try:
+                        key = str(json.loads(meta_raw).get("name") or "").strip()
+                    except json.JSONDecodeError:
+                        key = ""
+            if key:
+                keys.append(key)
+    return keys
+
+
+def _build_content_outline_ix(plan_doc: dict[str, Any], staged_svgs: list[Path]) -> str:
+    ordered_plan = sorted(
+        plan_doc.get("slides", []),
+        key=lambda s: (s.get("seq", 10**9), str(s.get("slide_id", ""))),
+    )
+    blocks: list[str] = []
+    for idx, svg_path in enumerate(staged_svgs, start=1):
+        sl = ordered_plan[idx - 1] if idx - 1 < len(ordered_plan) else {}
+        title = str(sl.get("title") or f"Slide {idx}").strip()
+        audience_move = str(sl.get("audience_move") or "Inform executive decision").strip()
+        relationships = str(sl.get("relationships") or "structured evidence summary").strip()
+        lines = [
+            f"### Slide {idx:02d} - {title}",
+            f"- **Audience move**: {audience_move}",
+            f"- **Relationships**: {relationships}",
+        ]
+        marker_keys = _collect_slide_native_marker_keys(svg_path)
+        if marker_keys:
+            lines.append("- **Native-ready**: " + "; ".join(f"{k}=yes" for k in marker_keys))
+        blocks.append("\n".join(lines))
+    return "## IX. Content Outline\n\n" + "\n\n".join(blocks) + "\n"
+
+
+def _parse_template_masters(tdir: Path, alias: str) -> list[tuple[str, str]]:
+    """Extract (master_key, master_name) pairs from template spec_lock.md."""
+    lock_path = tdir / "spec_lock.md"
+    masters: list[tuple[str, str]] = []
+    if lock_path.is_file():
+        in_masters = False
+        for raw_line in lock_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if line.startswith("## "):
+                in_masters = line[3:].strip() == "pptx_masters"
+                continue
+            if in_masters:
+                m = _LOCK_ROW_RE.fullmatch(line)
+                if m and m.group(1).strip() and m.group(2).strip():
+                    masters.append((m.group(1).strip(), m.group(2).strip()))
+    if not masters:
+        masters.append(("master-0", f"{alias} Master"))
+    return masters
+
+
+def _is_full_canvas_rect_elem(elem: ET.Element, width: int, height: int) -> bool:
+    tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
+    if tag != "rect":
+        return False
+    x = (elem.get("x") or "0").strip().removesuffix("px")
+    y = (elem.get("y") or "0").strip().removesuffix("px")
+    w = (elem.get("width") or "").strip().removesuffix("px")
+    h = (elem.get("height") or "").strip().removesuffix("px")
+    try:
+        x_ok = float(x) == 0.0
+        y_ok = float(y) == 0.0
+        w_ok = w == "100%" or abs(float(w) - float(width)) <= 1.0
+        h_ok = h == "100%" or abs(float(h) - float(height)) <= 1.0
+        return x_ok and y_ok and w_ok and h_ok
+    except ValueError:
+        return False
+
+
+def _parse_svg_viewbox(root: ET.Element, default_w: float, default_h: float) -> tuple[float, float]:
+    vb = (root.get("viewBox") or "").strip()
+    if vb:
+        parts = [p for p in re.split(r"[\s,]+", vb) if p]
+        if len(parts) == 4:
+            try:
+                w, h = float(parts[2]), float(parts[3])
+                if w > 0 and h > 0:
+                    return w, h
+            except ValueError:
+                pass
+    try:
+        w = float((root.get("width") or "").removesuffix("px"))
+        h = float((root.get("height") or "").removesuffix("px"))
+        if w > 0 and h > 0:
+            return w, h
+    except ValueError:
+        pass
+    return default_w, default_h
+
+
+def _scale_num_str(raw: str | None, factor: float) -> str | None:
+    if raw is None:
+        return None
+    s = raw.strip()
+    suffix = "px" if s.endswith("px") else ""
+    num_s = s[:-2] if suffix else s
+    try:
+        val = float(num_s) * factor
+        return f"{val:.2f}".rstrip("0").rstrip(".") + suffix
+    except ValueError:
+        return raw
+
+
+def _scale_svg_path_d(d: str, sx: float, sy: float) -> str:
+    tokens = _PATH_TOKEN_RE.findall(d)
+    out: list[str] = []
+    cmd = ""
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.isalpha():
+            cmd = tok
+            out.append(tok)
+            i += 1
+            continue
+        upper = cmd.upper()
+        if upper in {"M", "L", "T"} and i + 1 < len(tokens):
+            out.append(f"{float(tokens[i]) * sx:.2f}".rstrip("0").rstrip("."))
+            out.append(f"{float(tokens[i + 1]) * sy:.2f}".rstrip("0").rstrip("."))
+            i += 2
+        elif upper == "H":
+            out.append(f"{float(tokens[i]) * sx:.2f}".rstrip("0").rstrip("."))
+            i += 1
+        elif upper == "V":
+            out.append(f"{float(tokens[i]) * sy:.2f}".rstrip("0").rstrip("."))
+            i += 1
+        elif upper in {"S", "Q"} and i + 3 < len(tokens):
+            for k in range(2):
+                out.append(f"{float(tokens[i + 2 * k]) * sx:.2f}".rstrip("0").rstrip("."))
+                out.append(f"{float(tokens[i + 2 * k + 1]) * sy:.2f}".rstrip("0").rstrip("."))
+            i += 4
+        elif upper == "C" and i + 5 < len(tokens):
+            for k in range(3):
+                out.append(f"{float(tokens[i + 2 * k]) * sx:.2f}".rstrip("0").rstrip("."))
+                out.append(f"{float(tokens[i + 2 * k + 1]) * sy:.2f}".rstrip("0").rstrip("."))
+            i += 6
+        elif upper == "A" and i + 6 < len(tokens):
+            out.append(f"{float(tokens[i]) * sx:.2f}".rstrip("0").rstrip("."))
+            out.append(f"{float(tokens[i + 1]) * sy:.2f}".rstrip("0").rstrip("."))
+            out.extend(tokens[i + 2 : i + 5])
+            out.append(f"{float(tokens[i + 5]) * sx:.2f}".rstrip("0").rstrip("."))
+            out.append(f"{float(tokens[i + 6]) * sy:.2f}".rstrip("0").rstrip("."))
+            i += 7
+        else:
+            out.append(tok)
+            i += 1
+    return " ".join(out)
+
+
+def _scale_svg_atom(elem: ET.Element, sx: float, sy: float) -> None:
+    if abs(sx - 1.0) <= 1e-4 and abs(sy - 1.0) <= 1e-4:
+        return
+    s_avg = (sx + sy) / 2.0
+    for attr in ("x", "width", "x1", "x2", "cx", "rx"):
+        if attr in elem.attrib:
+            elem.set(attr, _scale_num_str(elem.get(attr), sx) or "")
+    for attr in ("y", "height", "y1", "y2", "cy", "ry"):
+        if attr in elem.attrib:
+            elem.set(attr, _scale_num_str(elem.get(attr), sy) or "")
+    for attr in ("r", "font-size", "stroke-width"):
+        if attr in elem.attrib:
+            elem.set(attr, _scale_num_str(elem.get(attr), s_avg) or "")
+    if "d" in elem.attrib:
+        elem.set("d", _scale_svg_path_d(elem.get("d") or "", sx, sy))
+    if "points" in elem.attrib:
+        pts = [p for p in re.split(r"[\s,]+", (elem.get("points") or "").strip()) if p]
+        scaled_pts: list[str] = []
+        for idx in range(0, len(pts) - 1, 2):
+            try:
+                scaled_pts.append(f"{float(pts[idx]) * sx:.2f},{float(pts[idx + 1]) * sy:.2f}")
+            except ValueError:
+                scaled_pts.append(f"{pts[idx]},{pts[idx + 1]}")
+        elem.set("points", " ".join(scaled_pts))
+    for child in elem:
+        ctag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
+        if ctag == "tspan":
+            for attr in ("x", "dx"):
+                if attr in child.attrib:
+                    child.set(attr, _scale_num_str(child.get(attr), sx) or "")
+            for attr in ("y", "dy"):
+                if attr in child.attrib:
+                    child.set(attr, _scale_num_str(child.get(attr), sy) or "")
+            if "font-size" in child.attrib:
+                child.set("font-size", _scale_num_str(child.get("font-size"), s_avg) or "")
+
+
+def _clean_layer_atom(elem: ET.Element, layer: str, sx: float, sy: float, root_font: str) -> ET.Element:
+    atom = copy.deepcopy(elem)
+    for k in list(atom.attrib):
+        if k in _STRIP_ROUNDTRIP_ATTRS:
+            del atom.attrib[k]
+    xlink_href = atom.attrib.pop(f"{{{_XLINK_NS}}}href", None)
+    if xlink_href and "href" not in atom.attrib:
+        atom.set("href", xlink_href)
+    _scale_svg_atom(atom, sx, sy)
+    atom.set("data-pptx-layer", layer)
+    tag = atom.tag.split("}")[-1] if "}" in atom.tag else atom.tag
+    if tag == "text" and not atom.get("font-family") and root_font:
+        atom.set("font-family", root_font)
+    return atom
+
+
+def _extract_layer_atoms_from_svg(
+    svg_path: Path,
+    layer: str,
+    canvas_w: int,
+    canvas_h: int,
+) -> list[ET.Element]:
+    root = parse_xml_safe(svg_path.read_bytes())
+    src_w, src_h = _parse_svg_viewbox(root, float(canvas_w), float(canvas_h))
+    sx = float(canvas_w) / src_w
+    sy = float(canvas_h) / src_h
+    root_font = (root.get("font-family") or "Arial, sans-serif").strip()
+    atoms: list[ET.Element] = []
+    visual_tags = {"image", "rect", "path", "line", "circle", "ellipse", "polygon", "polyline", "text"}
+
+    def _collect(node: ET.Element) -> None:
+        tag = node.tag.split("}")[-1] if "}" in node.tag else node.tag
+        if tag in {"defs", "metadata", "title", "desc", "style", "namedview"}:
+            return
+        if (
+            node.get("data-ph-type") is not None
+            or node.get("data-pptx-placeholder") is not None
+            or node.get("data-pptx-placeholder-local-geometry") is not None
+            or node.get("visibility") == "hidden"
+        ):
+            return
+        if _is_full_canvas_rect_elem(node, round(src_w), round(src_h)):
+            return
+        if tag == "g":
+            for child in list(node):
+                _collect(child)
+            return
+        if tag not in visual_tags:
+            return
+        if tag == "path":
+            fill_val = (node.get("fill") or "").strip().lower()
+            stroke_val = (node.get("stroke") or "").strip().lower()
+            if fill_val == "none" and stroke_val in {"", "none"}:
+                return
+        atoms.append(_clean_layer_atom(node, layer, sx, sy, root_font))
+
+    for child in list(root):
+        _collect(child)
+    return atoms
+
+
+def _extract_layer_atoms_from_clean_pptx(
+    clean_pptx: Path,
+    staging: Path,
+    canvas_w: int,
+    canvas_h: int,
+) -> tuple[list[ET.Element], list[ET.Element]]:
+    prs = Presentation(str(clean_pptx))
+    sw = float(getattr(prs, "slide_width", 0) or 1)
+    sh = float(getattr(prs, "slide_height", 0) or 1)
+    img_dir = staging / "images"
+
+    def _extract_container(shapes: Any, layer: str) -> list[ET.Element]:
+        out: list[ET.Element] = []
+        for idx, shape in enumerate(shapes, start=1):
+            if getattr(shape, "is_placeholder", False):
+                continue
+            x = (float(getattr(shape, "left", 0) or 0) / sw) * canvas_w
+            y = (float(getattr(shape, "top", 0) or 0) / sh) * canvas_h
+            w = (float(getattr(shape, "width", 0) or 0) / sw) * canvas_w
+            h = (float(getattr(shape, "height", 0) or 0) / sh) * canvas_h
+            if w <= 0 or h <= 0:
+                continue
+            if getattr(shape, "shape_type", None) == MSO_SHAPE_TYPE.PICTURE:
+                img_dir.mkdir(parents=True, exist_ok=True)
+                ext = getattr(shape.image, "ext", "png") or "png"
+                fname = f"client_{layer}_{idx}.{ext}"
+                (img_dir / fname).write_bytes(shape.image.blob)
+                el = ET.Element(f"{{{_SVG_NS}}}image", {
+                    "data-pptx-layer": layer,
+                    "href": f"../images/{fname}",
+                    "x": f"{x:.2f}",
+                    "y": f"{y:.2f}",
+                    "width": f"{w:.2f}",
+                    "height": f"{h:.2f}",
+                    "preserveAspectRatio": "none",
+                })
+                out.append(el)
+                continue
+            fill_hex = None
+            try:
+                if getattr(shape.fill, "type", None) == MSO_FILL.SOLID:
+                    fc = shape.fill.fore_color
+                    if fc.type == MSO_COLOR_TYPE.RGB and fc.rgb is not None:
+                        fill_hex = f"#{fc.rgb}"
+            except Exception:
+                fill_hex = None
+            if fill_hex:
+                out.append(ET.Element(f"{{{_SVG_NS}}}rect", {
+                    "data-pptx-layer": layer,
+                    "x": f"{x:.2f}",
+                    "y": f"{y:.2f}",
+                    "width": f"{w:.2f}",
+                    "height": f"{h:.2f}",
+                    "fill": fill_hex,
+                }))
+            if getattr(shape, "has_text_frame", False) and shape.text_frame.text.strip():
+                txt = shape.text_frame.text.strip()
+                t_el = ET.Element(f"{{{_SVG_NS}}}text", {
+                    "data-pptx-layer": layer,
+                    "x": f"{x + 8:.2f}",
+                    "y": f"{y + min(h * 0.7, 24.0):.2f}",
+                    "font-family": "Arial, sans-serif",
+                    "font-size": "16",
+                    "fill": "#1A202C",
+                })
+                t_el.text = txt
+                out.append(t_el)
+        return out
+
+    m_atoms = _extract_container(prs.slide_masters[0].shapes, "master") if prs.slide_masters else []
+    l_atoms = _extract_container(prs.slide_layouts[0].shapes, "layout") if prs.slide_layouts else []
+    return m_atoms, l_atoms
+
+
+def _collect_client_layer_atoms(
+    tdir: Path,
+    staging: Path,
+    canvas_w: int,
+    canvas_h: int,
+) -> tuple[list[ET.Element], list[ET.Element]]:
+    master_svgs = sorted((tdir / "svg").glob("master_*.svg")) or sorted((tdir / "templates").glob("master_*.svg"))
+    layout_svgs = sorted((tdir / "svg").glob("layout_*.svg")) or sorted((tdir / "templates").glob("layout_*.svg"))
+    if master_svgs or layout_svgs:
+        m_atoms = _extract_layer_atoms_from_svg(master_svgs[0], "master", canvas_w, canvas_h) if master_svgs else []
+        l_atoms = _extract_layer_atoms_from_svg(layout_svgs[0], "layout", canvas_w, canvas_h) if layout_svgs else []
+        return m_atoms, l_atoms
+    clean_pptx = tdir / "clean_template.pptx"
+    if clean_pptx.is_file():
+        return _extract_layer_atoms_from_clean_pptx(clean_pptx, staging, canvas_w, canvas_h)
+    return [], []
+
+
+def _inject_structured_layer_atoms(
+    svg_bytes: bytes,
+    master_atoms: list[ET.Element],
+    layout_atoms: list[ET.Element],
+    width: int,
+    height: int,
+) -> bytes:
+    if not master_atoms and not layout_atoms:
+        return svg_bytes
+    root = parse_xml_safe(svg_bytes)
+    existing_layers = {
+        (el.get("data-pptx-layer") or "").strip().lower()
+        for el in root
+        if el.get("data-pptx-layer")
+    }
+    to_inject: list[tuple[str, ET.Element]] = []
+    if "master" not in existing_layers:
+        to_inject.extend(("master", copy.deepcopy(a)) for a in master_atoms)
+    if "layout" not in existing_layers:
+        to_inject.extend(("layout", copy.deepcopy(a)) for a in layout_atoms)
+    if not to_inject:
+        return svg_bytes
+
+    used_ids = {el.get("id") for el in root.iter() if el.get("id")}
+    insert_idx = 0
+    for idx, child in enumerate(list(root)):
+        tag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
+        if tag in {"defs", "metadata", "title", "desc", "style", "namedview"}:
+            insert_idx = idx + 1
+            continue
+        if _is_full_canvas_rect_elem(child, width, height):
+            insert_idx = idx + 1
+            continue
+        break
+
+    counters = {"master": 0, "layout": 0}
+    for layer, atom in to_inject:
+        counters[layer] += 1
+        cand = f"client_{layer}_{counters[layer]}"
+        while cand in used_ids:
+            counters[layer] += 1
+            cand = f"client_{layer}_{counters[layer]}"
+        atom.set("id", cand)
+        used_ids.add(cand)
+        root.insert(insert_idx, atom)
+        insert_idx += 1
+
+    ET.register_namespace("", _SVG_NS)
+    serialized = ET.tostring(root, encoding="unicode")
+    if not serialized.lstrip().startswith("<?xml"):
+        serialized = '<?xml version="1.0" encoding="UTF-8"?>\n' + serialized
+    return serialized.encode("utf-8")
+
+
+def _ensure_structured_svg_attrs(
+    svg_bytes: bytes,
+    *,
+    width: int,
+    height: int,
+    default_master_key: str,
+    default_master_name: str,
+    default_layout_key: str,
+    default_layout_name: str,
+) -> tuple[bytes, str, str, str, str]:
+    """Ensure staged SVG root declares structured Master/Layout metadata and background id."""
+    root = parse_xml_safe(svg_bytes)
+    cur_m_key = (root.get("data-pptx-master") or "").strip()
+    cur_m_name = (root.get("data-pptx-master-name") or "").strip()
+    cur_l_key = (root.get("data-pptx-layout") or "").strip()
+    cur_l_name = (root.get("data-pptx-layout-name") or "").strip()
+
+    m_key = cur_m_key or default_master_key
+    m_name = cur_m_name or default_master_name
+    l_key = cur_l_key or default_layout_key
+    l_name = cur_l_name or default_layout_name
+
+    changed = not (cur_m_key and cur_m_name and cur_l_key and cur_l_name)
+    if not cur_m_key:
+        root.set("data-pptx-master", m_key)
+    if not cur_m_name:
+        root.set("data-pptx-master-name", m_name)
+    if not cur_l_key:
+        root.set("data-pptx-layout", l_key)
+    if not cur_l_name:
+        root.set("data-pptx-layout-name", l_name)
+
+    used_ids = {el.get("id") for el in root.iter() if el.get("id")}
+    bg_counter = 0
+    for child in list(root):
+        if _is_full_canvas_rect_elem(child, width, height) and not (child.get("id") or "").strip():
+            cand = "bg_canvas" if bg_counter == 0 else f"bg_canvas_{bg_counter}"
+            while cand in used_ids:
+                bg_counter += 1
+                cand = f"bg_canvas_{bg_counter}"
+            child.set("id", cand)
+            used_ids.add(cand)
+            changed = True
+
+    if not changed:
+        return svg_bytes, m_key, m_name, l_key, l_name
+
+    ET.register_namespace("", _SVG_NS)
+    serialized = ET.tostring(root, encoding="unicode")
+    if not serialized.lstrip().startswith("<?xml"):
+        serialized = '<?xml version="1.0" encoding="UTF-8"?>\n' + serialized
+    return serialized.encode("utf-8"), m_key, m_name, l_key, l_name
+
+
+def _project_structured_design_spec(
+    tdir: Path,
+    contract: dict[str, Any],
+    primary_language: str,
+    outline_ix: str = "",
+) -> str:
+    base_spec = (tdir / "design_spec.md").read_text(encoding="utf-8").rstrip()
+    colors = contract["color_slots"]
+    bp = contract.get("brand_projection") or {}
+    color_source = ((bp.get("template_shell") or {}).get("color_source")) or contract["theme_id"]
+    projected = (
+        f"{base_spec}\n\n"
+        "## Brand Projection (Compiled)\n"
+        f"- **primary_language**: `{primary_language}`\n"
+        f"- **theme_id**: `{contract['theme_id']}` (`{color_source}`)\n"
+        f"- **projected_colors**: bg `{colors['bg']}`, surface `{colors['surface']}`, "
+        f"text `{colors['text_primary']}`, muted `{colors['text_muted']}`, accent `{colors['accent']}`\n"
+    )
+    if "## IX. Content Outline" not in projected and outline_ix:
+        projected += "\n" + outline_ix
+    return projected
+
+
+def _project_structured_spec_lock(
+    contract: dict[str, Any],
+    primary_language: str,
+    page_bindings: list[tuple[int, str, str, str, str]],
+    deck_title: str = "Executive Presentation",
+) -> str:
+    common = _spec_lock_common_sections(contract, primary_language, deck_title=deck_title)
+    masters_ordered: list[tuple[str, str]] = []
+    seen_masters: set[str] = set()
+    layouts_ordered: list[tuple[str, str, str, int]] = []
+    seen_layouts: set[str] = set()
+    page_lines: list[str] = []
+
+    for slide_idx, m_key, m_name, l_key, l_name in page_bindings:
+        if m_key not in seen_masters:
+            seen_masters.add(m_key)
+            masters_ordered.append((m_key, m_name))
+        if l_key not in seen_layouts:
+            seen_layouts.add(l_key)
+            layouts_ordered.append((l_key, m_key, l_name, slide_idx))
+        page_lines.append(f"- P{slide_idx:02d}: {l_key}")
+
+    master_lines = "\n".join(f"- {mk}: {mn}" for mk, mn in masters_ordered)
+    layout_lines = "\n".join(f"- {lk}: {mk} | {ln} | P{sidx:02d}" for lk, mk, ln, sidx in layouts_ordered)
+    page_layout_lines = "\n".join(page_lines)
+    return f"""<!-- ppt-master-schema: spec-lock/v1 -->
+# Spec Lock ({contract['template_alias']} / {contract['theme_id']})
+
+{common}
+
+## pptx_structure
+- mode: structured
+
+## pptx_masters
+{master_lines}
+
+## pptx_layouts
+{layout_lines}
+
+## page_pptx_layouts
+{page_layout_lines}
 """
 
 
@@ -228,23 +815,92 @@ def build_pptx(
 
         try:
             is_rt = state.get("authoritative_mode") == "pptx_roundtrip"
+            pptx_structure_mode, fallback_reason, tdir = _resolve_structure_mode(contract)
+            canvas_w = int(contract["canvas"]["width_px"])
+            canvas_h = int(contract["canvas"]["height_px"])
+            masters = _parse_template_masters(tdir, contract["template_alias"]) if pptx_structure_mode == "structured" else []
+            default_master_key, default_master_name = masters[0] if masters else ("master-0", "Default Master")
+            client_master_atoms: list[ET.Element] = []
+            client_layout_atoms: list[ET.Element] = []
+            if not is_rt and pptx_structure_mode == "structured":
+                client_master_atoms, client_layout_atoms = _collect_client_layer_atoms(
+                    tdir, staging, canvas_w, canvas_h
+                )
+
             svg_out.mkdir(parents=True, exist_ok=True)
             staged_svgs: list[Path] = []
             ordered_manifest: list[dict[str, str]] = []
+            page_bindings: list[tuple[int, str, str, str, str]] = []
             for idx, (sid, src_svg) in enumerate(active_slides, start=1):
                 if not src_svg.exists():
                     raise EngineError("SLIDE_MISSING", f"Compiled SVG missing for slide '{sid}'.")
                 svg_bytes = src_svg.read_bytes()
+                if not is_rt and b"data-pptx-replace-with" in svg_bytes:
+                    stamp_proc = run_ppt_master_script(
+                        "stamp_native_fallbacks.py",
+                        [str(src_svg), "--write"],
+                        cwd=rdir,
+                        check_attribution=False,
+                    )
+                    if stamp_proc.returncode != 0:
+                        raise EngineError(
+                            "PRE_GATE_FAILED",
+                            f"stamp_native_fallbacks.py failed for slide '{sid}'.",
+                            {
+                                "slide_id": sid,
+                                "stdout": stamp_proc.stdout.strip()[-300:],
+                                "stderr": stamp_proc.stderr.strip()[-300:],
+                            },
+                        )
+                    svg_bytes = src_svg.read_bytes()
+                if not is_rt and pptx_structure_mode == "structured":
+                    svg_bytes = _inject_structured_layer_atoms(
+                        svg_bytes,
+                        client_master_atoms,
+                        client_layout_atoms,
+                        canvas_w,
+                        canvas_h,
+                    )
+                    svg_bytes, m_key, m_name, l_key, l_name = _ensure_structured_svg_attrs(
+                        svg_bytes,
+                        width=canvas_w,
+                        height=canvas_h,
+                        default_master_key=default_master_key,
+                        default_master_name=default_master_name,
+                        default_layout_key=f"layout-p{idx:02d}",
+                        default_layout_name=f"Slide {idx} Layout",
+                    )
+                    page_bindings.append((idx, m_key, m_name, l_key, l_name))
                 dst_svg = svg_out / f"{idx:02d}_{sid}.svg"
                 dst_svg.write_bytes(svg_bytes)
                 staged_svgs.append(dst_svg)
                 ordered_manifest.append({"slide_id": sid, "svg_sha256": file_sha256(src_svg)})
 
             lang = str(plan_doc.get("primary_language", "zh-CN"))
-            atomic_write_text(staging / "spec_lock.md", _synthesize_spec_lock(contract, primary_language=lang))
+            deck_title = str(plan_doc.get("title") or contract["template_alias"]).strip() or "Executive Presentation"
+            outline_ix = _build_content_outline_ix(plan_doc, staged_svgs) if not is_rt else ""
+            if not is_rt and pptx_structure_mode == "structured":
+                for asset_dir in ("images", "icons"):
+                    src_asset = tdir / asset_dir
+                    if src_asset.is_dir():
+                        shutil.copytree(src_asset, staging / asset_dir, dirs_exist_ok=True)
+                atomic_write_text(
+                    staging / "design_spec.md",
+                    _project_structured_design_spec(tdir, contract, lang, outline_ix=outline_ix),
+                )
+                atomic_write_text(
+                    staging / "spec_lock.md",
+                    _project_structured_spec_lock(contract, lang, page_bindings, deck_title=deck_title),
+                )
+            else:
+                atomic_write_text(
+                    staging / "spec_lock.md",
+                    _build_flat_spec_lock(contract, primary_language=lang, deck_title=deck_title),
+                )
 
             # Enforce deterministic pre-compile hard gate before compiling PPTX
-            pre_res = lint_pre_svgs(staged_svgs, contract, run_vendor_checker=False, require_6zones=not is_rt)
+            req_6z = bool(contract.get("legacy_6zone", False)) and not is_rt
+            pre_res = lint_pre_svgs(staged_svgs, contract, run_vendor_checker=False, require_6zones=req_6z)
             if not pre_res["ok"]:
                 raise EngineError(
                     "PRE_GATE_FAILED",
@@ -331,6 +987,8 @@ def build_pptx(
                 "run_id": run_id,
                 "revision": int(state.get("revision", 1)),
                 "authoritative_mode": state.get("authoritative_mode", "svg_authored"),
+                "pptx_structure_mode": pptx_structure_mode,
+                "fallback_reason": fallback_reason,
                 **({"active_roundtrip_dir": state["active_roundtrip_dir"]} if is_rt and state.get("active_roundtrip_dir") else {}),
                 **({"roundtrip_receipt": roundtrip_receipt} if roundtrip_receipt is not None else {}),
                 "contract_sha256": state["contract_sha256"],
@@ -357,6 +1015,8 @@ def build_pptx(
                 "slide_count": len(staged_svgs),
                 "native_charts_and_tables": has_native,
                 "native_counts": native_counts,
+                "pptx_structure_mode": pptx_structure_mode,
+                "fallback_reason": fallback_reason,
                 **({"roundtrip_receipt": roundtrip_receipt} if roundtrip_receipt is not None else {}),
             }
         finally:

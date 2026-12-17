@@ -34,7 +34,9 @@ from ppt_expert_engine.compiler import (  # noqa: E402
     parse_roundtrip_receipt,
     verify_compiled_native_objects,
 )
+from ppt_expert_engine.contracts import freeze_contract  # noqa: E402
 from ppt_expert_engine.delivery import evaluate_delivery_gate  # noqa: E402
+from ppt_expert_engine.distill import distill_template  # noqa: E402
 from ppt_expert_engine.errors import EngineError  # noqa: E402
 from ppt_expert_engine.patcher import apply_review_patch, rollback_review_patch, unpack_roundtrip  # noqa: E402
 from ppt_expert_engine.qa_lint import lint_post_pptx, lint_pre_svgs, run_qa_gate  # noqa: E402
@@ -55,6 +57,8 @@ from ppt_expert_engine.vendor import run_ppt_master_script  # noqa: E402
 from ppt_expert_engine.workflow import (  # noqa: E402
     compile_slide,
     confirm_plan,
+    get_run_state,
+    get_slide_brief,
     init_run,
     load_run_state,
     require_confirmed_plan,
@@ -62,6 +66,7 @@ from ppt_expert_engine.workflow import (  # noqa: E402
     save_plan,
     save_review_report,
     slide_svg_sort_key,
+    validate_storyline_plan,
 )
 
 
@@ -211,6 +216,7 @@ class TestQaPatchE2E(unittest.TestCase):
             ws,
             run_id,
             {
+                "plan_schema_version": "1.0",
                 "title": "Two Slide Deck",
                 "out_of_scope": ["Confidential pricing details"],
                 "slides": [
@@ -288,6 +294,7 @@ class TestQaPatchE2E(unittest.TestCase):
             rdir = run_dir_for(ws, run_id)
 
             plan_payload = {
+                "plan_schema_version": "1.0",
                 "title": "Idempotent Plan",
                 "out_of_scope": ["Legacy footnotes"],
                 "slides": [
@@ -376,7 +383,7 @@ class TestQaPatchE2E(unittest.TestCase):
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080"
      font-family="Arial, Microsoft YaHei, sans-serif">
   <defs>
-    <filter id="blur_effect"><feGaussianBlur stdDeviation="2"/></filter>
+    <mask id="m1"/>
   </defs>
   <rect x="0" y="0" width="1920" height="1080" fill="#FFFFFF" />
   <g id="zone_title_band" data-pptx-bounds="82,64,1520,76">
@@ -403,7 +410,7 @@ class TestQaPatchE2E(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            res = lint_pre_svgs([bad_svg_path], contract, run_vendor_checker=False)
+            res = lint_pre_svgs([bad_svg_path], contract, run_vendor_checker=False, require_6zones=True)
             self.assertFalse(res["ok"])
             self.assertEqual(res["stage"], "pre")
             rule_ids = {f["rule_id"] for f in res["findings"]}
@@ -438,7 +445,7 @@ class TestQaPatchE2E(unittest.TestCase):
             save_plan(
                 ws,
                 "run_pre_block",
-                {"out_of_scope": ["Legacy"], "slides": [{"slide_id": "p01", "seq": 1, "title": "Bad Slide", "pattern_id": "P02_exec_summary"}]},
+                {"plan_schema_version": "1.0", "out_of_scope": ["Legacy"], "slides": [{"slide_id": "p01", "seq": 1, "title": "Bad Slide", "pattern_id": "P02_exec_summary"}]},
             )
             confirm_plan(ws, "run_pre_block")
             compile_slide(ws, "run_pre_block", "p01", native_trunc_svg)
@@ -815,6 +822,7 @@ class TestQaPatchE2E(unittest.TestCase):
                 ws,
                 "e2e_track_b",
                 {
+                    "plan_schema_version": "1.0",
                     "title": "Native Chart Deck",
                     "out_of_scope": ["Raw unaggregated logs"],
                     "slides": [{"slide_id": "p01", "seq": 1, "title": "Chart Slide"}],
@@ -854,6 +862,7 @@ class TestQaPatchE2E(unittest.TestCase):
             # 7b. confirm_plan digest binding & idempotency plan-change detection
             init_run(ws, "run_plan_bind")
             plan_v1 = {
+                "plan_schema_version": "1.0",
                 "title": "Plan V1",
                 "out_of_scope": ["Legacy data"],
                 "slides": [
@@ -869,6 +878,7 @@ class TestQaPatchE2E(unittest.TestCase):
 
             # Modifying plan and re-using same confirm caller_op_id raises IDEMPOTENCY_CONFLICT
             plan_v2 = {
+                "plan_schema_version": "1.0",
                 "title": "Plan V1",
                 "out_of_scope": ["Legacy data"],
                 "slides": [
@@ -959,6 +969,7 @@ class TestQaPatchE2E(unittest.TestCase):
                 ws,
                 "run_sq_chart",
                 {
+                    "plan_schema_version": "1.0",
                     "title": "Single Quote Chart",
                     "out_of_scope": ["Raw dumps"],
                     "slides": [{"slide_id": "p01", "seq": 1, "title": "Chart"}],
@@ -1150,6 +1161,7 @@ class TestQaPatchE2E(unittest.TestCase):
             init_run(ws, "run_resave_confirm")
             rdir_rc = run_dir_for(ws, "run_resave_confirm", create=False)
             identical_plan = {
+                "plan_schema_version": "1.0",
                 "title": "Identical Plan",
                 "out_of_scope": ["Legacy footnotes"],
                 "slides": [{"slide_id": "p01", "seq": 1, "title": "Slide 1"}],
@@ -1490,6 +1502,7 @@ class TestQaPatchE2E(unittest.TestCase):
 
             # Also confirm_plan rejects tampered confirmed quantitative / matrix plan on disk
             consistent_plan = {
+                "plan_schema_version": "1.0",
                 "title": "Consistent Quant + Matrix Plan",
                 "out_of_scope": ["Raw transaction dumps"],
                 "slides": [
@@ -1752,7 +1765,7 @@ class TestQaPatchE2E(unittest.TestCase):
 """,
                 encoding="utf-8",
             )
-            edge_res = lint_pre_svgs([pre_edge_svg], contract, run_vendor_checker=False)
+            edge_res = lint_pre_svgs([pre_edge_svg], contract, run_vendor_checker=False, require_6zones=True)
             self.assertFalse(edge_res["ok"])
             edge_rules = {f["rule_id"] for f in edge_res["findings"]}
             self.assertIn("INVALID_ZONE_BOUNDS", edge_rules)
@@ -2407,6 +2420,7 @@ class TestQaPatchE2E(unittest.TestCase):
                     ws,
                     "run_cov_fresh",
                     {
+                        "plan_schema_version": "1.0",
                         "title": "Cov Fresh",
                         "out_of_scope": ["Legacy"],
                         "slides": [{"slide_id": "p01", "seq": 1, "title": "S1"}],
@@ -3658,6 +3672,437 @@ class TestQaPatchE2E(unittest.TestCase):
             self.assertTrue(osc_rt_rep["oscillation_detected"])
             osc_rt_doc = json.loads((rdir_rt / "review_report.json").read_text(encoding="utf-8"))
             self.assertEqual(osc_rt_doc["findings"][0]["status"], "regressed")
+
+    def test_20_v4_phase1_brief_and_carrier_fidelity(self) -> None:
+        """AC-26 & AC-27: v2.0 storyline brief enforcement, SPEC_CONFLICT, free-form SVG & carrier fidelity."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            run_id = "run_v4_p1"
+            rdir = init_run(ws, run_id, template_alias="corp-default", theme_id="corp-navy", preset_id="consulting-async")["run_dir"]
+            rdir_path = Path(rdir)
+            contract = json.loads((rdir_path / "design_contract.json").read_text(encoding="utf-8"))
+
+            base_slide = {
+                "slide_id": "p01",
+                "seq": 1,
+                "title": "Operating Model Transformation",
+                "pattern_id": "P12_roadmap",
+                "core_message": "Three-wave operating model cutover completes in Q4.",
+                "audience_move": "Approve Wave 1 staffing and budget release.",
+                "relationships": "sequential 3-phase execution timeline",
+                "composition": "horizontal 3-stage chevron flow with milestone callouts",
+                "visual_carrier": "flow",
+            }
+
+            # AC-26a: save_plan (default v2.0) rejects missing/whitespace required fields, invalid pattern_id, duplicate/non-contiguous seq
+            invalid_v2_cases = [
+                ("missing_core_message", {k: v for k, v in base_slide.items() if k != "core_message"}),
+                ("whitespace_core_message", {**base_slide, "core_message": "   \t "}),
+                ("missing_composition", {k: v for k, v in base_slide.items() if k != "composition"}),
+                ("whitespace_composition", {**base_slide, "composition": "   "}),
+                ("missing_visual_carrier", {k: v for k, v in base_slide.items() if k != "visual_carrier"}),
+                ("whitespace_visual_carrier", {**base_slide, "visual_carrier": "\n"}),
+                ("invalid_pattern_id", {**base_slide, "pattern_id": "P99_nonexistent"}),
+            ]
+            for label, bad_slide in invalid_v2_cases:
+                with self.subTest(case=label):
+                    with self.assertRaises(EngineError) as ctx:
+                        save_plan(
+                            ws,
+                            run_id,
+                            {
+                                "title": "Bad V2 Plan",
+                                "out_of_scope": ["Raw appendices"],
+                                "slides": [bad_slide],
+                            },
+                        )
+                    self.assertEqual(ctx.exception.code, "INVALID_PLAN")
+
+            for label, seqs in [("duplicate_seq", [1, 1]), ("non_contiguous_seq", [1, 3])]:
+                with self.subTest(case=label):
+                    with self.assertRaises(EngineError) as ctx:
+                        save_plan(
+                            ws,
+                            run_id,
+                            {
+                                "title": "Bad Seq Plan",
+                                "out_of_scope": ["Raw appendices"],
+                                "slides": [
+                                    {**base_slide, "slide_id": "p01", "seq": seqs[0]},
+                                    {**base_slide, "slide_id": "p02", "seq": seqs[1]},
+                                ],
+                            },
+                        )
+                    self.assertEqual(ctx.exception.code, "INVALID_PLAN")
+
+            # AC-26b: valid v2.0 plan with flow + native chart slides succeeds and get_slide_brief returns brief
+            chart_slide = {
+                "slide_id": "p02",
+                "seq": 2,
+                "title": "Quarterly Revenue Reached 84M USD",
+                "pattern_id": "P03_chart_insight",
+                "core_message": "Q4 revenue grew 18% YoY to 84M USD driven by enterprise.",
+                "audience_move": "Confirm enterprise expansion target for FY27.",
+                "relationships": "quarterly YoY revenue trend comparison",
+                "composition": "asymmetric 65/35 native column chart left and insight callouts right",
+                "visual_carrier": "chart",
+                "fact_ids": ["rev_q4"],
+                "evidence_refs": [
+                    {
+                        "fact_id": "rev_q4",
+                        "value": 84,
+                        "unit": "M USD",
+                        "period": "FY26 Q4",
+                        "source_ref": "ledger_q4.csv#L12",
+                    }
+                ],
+            }
+            saved_v2 = save_plan(
+                ws,
+                run_id,
+                {
+                    "title": "V4 Phase 1 Deck",
+                    "out_of_scope": ["Unverified forecasts"],
+                    "slides": [base_slide, chart_slide],
+                },
+            )
+            self.assertTrue(saved_v2["ok"])
+            confirm_plan(ws, run_id)
+
+            brief_res = get_slide_brief(ws, run_id, "p01")
+            self.assertTrue(brief_res["ok"])
+            self.assertEqual(brief_res["plan_schema_version"], "2.0")
+            self.assertEqual(brief_res["brief"]["core_message"], base_slide["core_message"])
+            self.assertEqual(brief_res["brief"]["composition"], base_slide["composition"])
+            self.assertEqual(brief_res["brief"]["visual_carrier"], "flow")
+            self.assertEqual(brief_res["brief"]["pattern_id"], "P12_roadmap")
+
+            # AC-26c: compile_slide with conflicting spec_data raises SPEC_CONFLICT
+            freeform_flow_svg = ws / "freeform_flow.svg"
+            freeform_flow_svg.write_text(
+                """<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080"
+     font-family="Arial, Microsoft YaHei, sans-serif">
+  <defs>
+    <filter id="card_shadow" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0F172A" flood-opacity="0.12"/>
+    </filter>
+  </defs>
+  <rect x="0" y="0" width="1920" height="1080" fill="#FFFFFF" />
+  <text x="80" y="100" font-size="30" font-weight="bold" fill="#1A202C">Operating Model Transformation</text>
+  <path d="M 120 420 L 620 420 L 650 470 L 620 520 L 120 520 Z" fill="#1B4B8A" filter="url(#card_shadow)" />
+  <text x="160" y="560" font-size="20" fill="#1A202C">Wave 1: Core Setup</text>
+</svg>
+""",
+                encoding="utf-8",
+            )
+            for conflict_spec in [
+                {"slide_id": "p02"},
+                {"pattern_id": "P01_cover_scope_nav"},
+                {"visual_carrier": "chart"},
+                {"core_message": "Different message"},
+                {"audience_move": "Different move"},
+                {"relationships": "Different relationships"},
+                {"composition": "Different composition"},
+            ]:
+                with self.subTest(conflict_spec=conflict_spec):
+                    with self.assertRaises(EngineError) as ctx_spec:
+                        compile_slide(ws, run_id, "p01", freeform_flow_svg, spec_data=conflict_spec)
+                    self.assertEqual(ctx_spec.exception.code, "SPEC_CONFLICT")
+
+            # P09_current_vs_target requires evidence_refs; qualitative P11_process_service_blueprint does not
+            with self.assertRaises(EngineError) as ctx_p09:
+                validate_storyline_plan(
+                    {
+                        "title": "P09 Missing Evidence",
+                        "out_of_scope": ["N/A"],
+                        "slides": [
+                            {
+                                **base_slide,
+                                "pattern_id": "P09_current_vs_target",
+                                "visual_carrier": "flow",
+                            }
+                        ],
+                    }
+                )
+            self.assertEqual(ctx_p09.exception.code, "INVALID_PLAN")
+            p11_ok = validate_storyline_plan(
+                {
+                    "title": "P11 Qualitative Flow",
+                    "out_of_scope": ["N/A"],
+                    "slides": [
+                        {
+                            **base_slide,
+                            "pattern_id": "P11_process_service_blueprint",
+                            "visual_carrier": "flow",
+                        }
+                    ],
+                }
+            )
+            self.assertEqual(len(p11_ok), 1)
+
+            # AC-27a: Default lint_pre_svgs passes free-form mbb-consulting SVG (no zone_* rects, whitelisted feDropShadow, data <path>)
+            compile_slide(ws, run_id, "p01", freeform_flow_svg)
+            p01_svg_path = rdir_path / "pages" / "p01" / "slide.svg"
+            pre_freeform = lint_pre_svgs([p01_svg_path], contract, run_vendor_checker=False)
+            self.assertTrue(pre_freeform["ok"], f"Expected free-form SVG to pass, got: {pre_freeform['findings']}")
+
+            # AC-27b: visual_carrier="flow" with >=2 foreground card <rect>s and no data/flow primitives fails with CARRIER_DEGRADATION_CARDS
+            degraded_cards_svg = ws / "degraded_cards.svg"
+            degraded_cards_svg.write_text(
+                """<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080"
+     font-family="Arial, Microsoft YaHei, sans-serif">
+  <rect x="0" y="0" width="1920" height="1080" fill="#FFFFFF" />
+  <text x="80" y="100" font-size="30" font-weight="bold" fill="#1A202C">Operating Model Transformation</text>
+  <rect x="100" y="240" width="520" height="320" rx="8" fill="#F4F6F9" stroke="#CBD5E1" />
+  <text x="130" y="300" font-size="20" fill="#1A202C">Card One</text>
+  <rect x="680" y="240" width="520" height="320" rx="8" fill="#F4F6F9" stroke="#CBD5E1" />
+  <text x="710" y="300" font-size="20" fill="#1A202C">Card Two</text>
+</svg>
+""",
+                encoding="utf-8",
+            )
+            compile_slide(ws, run_id, "p01", degraded_cards_svg)
+            pre_degraded = lint_pre_svgs([p01_svg_path], contract, run_vendor_checker=False)
+            self.assertFalse(pre_degraded["ok"])
+            self.assertIn("CARRIER_DEGRADATION_CARDS", {f["rule_id"] for f in pre_degraded["findings"]})
+
+            # AC-27b2: 4 card <rect>s + 1 or 4 decorative <line> dividers on visual_carrier="chart" still triggers CARRIER_DEGRADATION_CARDS
+            p02_svg_path = rdir_path / "pages" / "p02" / "slide.svg"
+            for line_cnt in (1, 4):
+                dividers = "\n".join(
+                    f'  <line x1="120" y1="{280 + idx * 140}" x2="1760" y2="{280 + idx * 140}" stroke="#CBD5E1" stroke-width="1" />'
+                    for idx in range(line_cnt)
+                )
+                chart_cards_svg = ws / f"chart_cards_{line_cnt}.svg"
+                chart_cards_svg.write_text(
+                    f"""<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080"
+     font-family="Arial, Microsoft YaHei, sans-serif">
+  <rect x="0" y="0" width="1920" height="1080" fill="#FFFFFF" />
+  <text x="80" y="100" font-size="30" font-weight="bold" fill="#1A202C">Quarterly Revenue Reached 84M USD</text>
+  <rect x="100" y="240" width="380" height="240" rx="8" fill="#F4F6F9" stroke="#CBD5E1" />
+  <text x="120" y="290" font-size="20" fill="#1A202C">Q1 Card</text>
+  <rect x="520" y="240" width="380" height="240" rx="8" fill="#F4F6F9" stroke="#CBD5E1" />
+  <text x="540" y="290" font-size="20" fill="#1A202C">Q2 Card</text>
+  <rect x="940" y="240" width="380" height="240" rx="8" fill="#F4F6F9" stroke="#CBD5E1" />
+  <text x="960" y="290" font-size="20" fill="#1A202C">Q3 Card</text>
+  <rect x="1360" y="240" width="380" height="240" rx="8" fill="#F4F6F9" stroke="#CBD5E1" />
+  <text x="1380" y="290" font-size="20" fill="#1A202C">Q4 Card</text>
+{dividers}
+</svg>
+""",
+                    encoding="utf-8",
+                )
+                compile_slide(ws, run_id, "p02", chart_cards_svg)
+                pre_chart_cards = lint_pre_svgs([p02_svg_path], contract, run_vendor_checker=False)
+                self.assertFalse(pre_chart_cards["ok"])
+                self.assertIn("CARRIER_DEGRADATION_CARDS", {f["rule_id"] for f in pre_chart_cards["findings"]})
+
+            # AC-27b3: build_pptx on staging/svg_output/01_p01.svg also enforces CARRIER_DEGRADATION_CARDS
+            with self.assertRaises(EngineError) as ctx_build_cards:
+                build_pptx(ws, run_id)
+            self.assertEqual(ctx_build_cards.exception.code, "PRE_GATE_FAILED")
+            self.assertIn(
+                "CARRIER_DEGRADATION_CARDS",
+                {f["rule_id"] for f in (ctx_build_cards.exception.detail or {}).get("findings", [])},
+            )
+
+            # AC-27c: Legitimate native bar chart SVG passes for visual_carrier="chart"
+            native_chart_svg = ws / "native_chart_p02.svg"
+            native_chart_svg.write_text(_valid_native_chart_svg(), encoding="utf-8")
+            compile_slide(ws, run_id, "p02", native_chart_svg)
+            pre_chart = lint_pre_svgs([p02_svg_path], contract, run_vendor_checker=False)
+            self.assertTrue(pre_chart["ok"], f"Expected native chart SVG to pass, got: {pre_chart['findings']}")
+
+            # AC-27d: legacy_6zone=True on contract still enforces zones_6
+            compile_slide(ws, run_id, "p01", freeform_flow_svg)
+            legacy_contract = {**contract, "legacy_6zone": True}
+            pre_legacy = lint_pre_svgs([p01_svg_path], legacy_contract, run_vendor_checker=False)
+            self.assertFalse(pre_legacy["ok"])
+            self.assertIn("ZONE_6_MISSING", {f["rule_id"] for f in pre_legacy["findings"]})
+
+    def test_21_v4_phase2_structured_build_and_flat_fallback(self) -> None:
+        """AC-30 + M2: Real PPTX distillation -> structured build_pptx, flat fallback on v1 template, macro fail-closed."""
+        from io import BytesIO
+        from pptx.util import Inches
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            tdir = ws / "isolated_templates"
+            tdir.mkdir(parents=True, exist_ok=True)
+            src_corp = PROJECT_ROOT / "templates" / "corp-default"
+            if src_corp.is_dir():
+                shutil.copytree(src_corp, tdir / "corp-default")
+            src_reg = PROJECT_ROOT / "templates" / "template_registry.yaml"
+            if src_reg.is_file():
+                shutil.copy2(src_reg, tdir / "template_registry.yaml")
+
+            with mock.patch("ppt_expert_engine.distill._templates_dir", return_value=tdir):
+                # 1. Build a real 16:9 PPTX with a client logo, brand bar & footer directly on slide_masters[0]
+                from pptx.dml.color import RGBColor
+                from pptx.enum.shapes import MSO_SHAPE
+                from pptx.shapes.shapetree import SlideShapes
+
+                logo_buf = BytesIO()
+                Image.new("RGBA", (120, 40), (27, 75, 138, 255)).save(logo_buf, format="PNG")
+                logo_buf.seek(0)
+
+                prs = Presentation()
+                prs.slide_width = Inches(13.333)
+                prs.slide_height = Inches(7.5)
+                master_shapes = SlideShapes(prs.slide_masters[0].shapes._spTree, prs.slide_masters[0])
+                master_shapes.add_picture(logo_buf, Inches(0.5), Inches(0.3), width=Inches(1.2))
+                brand_bar = master_shapes.add_shape(
+                    MSO_SHAPE.RECTANGLE, Inches(0.0), Inches(0.0), Inches(13.333), Inches(0.15)
+                )
+                brand_bar.fill.solid()
+                brand_bar.fill.fore_color.rgb = RGBColor(0x1B, 0x4B, 0x8A)
+                brand_bar.line.fill.background()
+                footer_tb = master_shapes.add_textbox(Inches(9.0), Inches(7.0), Inches(3.8), Inches(0.35))
+                footer_tb.text_frame.text = "ACME Confidential"
+                footer_tb.text_frame.paragraphs[0].font.size = Inches(0.18)
+                prs.slides.add_slide(prs.slide_layouts[0])
+                src_pptx = ws / "client_master.pptx"
+                prs.save(str(src_pptx))
+
+                distill_res = distill_template(src_pptx, alias="client-structured", allowed_roots=[ws])
+                self.assertTrue(distill_res["ok"])
+
+                # 2. Macro PPTX (vbaProject.bin) fails with UNSUPPORTED_MACRO_FORMAT and leaves registry unchanged
+                reg_before = (tdir / "template_registry.yaml").read_bytes()
+                macro_pptx = ws / "malicious_macro.pptx"
+                with zipfile.ZipFile(src_pptx, "r") as zin, zipfile.ZipFile(macro_pptx, "w") as zout:
+                    for item in zin.infolist():
+                        zout.writestr(item, zin.read(item.filename))
+                    zout.writestr("ppt/vbaProject.bin", b"FAKEVBA")
+                with self.assertRaises(EngineError) as ctx_macro:
+                    distill_template(macro_pptx, alias="macro-tpl", allowed_roots=[ws])
+                self.assertEqual(ctx_macro.exception.code, "UNSUPPORTED_MACRO_FORMAT")
+                self.assertEqual((tdir / "template_registry.yaml").read_bytes(), reg_before)
+
+                # 3. Structured E2E: freeze_contract(template-native) -> init_run -> save_plan(v2.0) -> confirm_plan -> compile_slide -> build_pptx -> qa_gate
+                contract_res = freeze_contract(
+                    "client-structured",
+                    theme_id="template-native",
+                    preset_id="consulting-async",
+                    output_path=ws / "contract_structured.json",
+                    workspace_root=ws,
+                )
+                self.assertTrue(contract_res["ok"])
+
+                run_id = "run_structured"
+                init_run(
+                    ws,
+                    run_id,
+                    template_alias="client-structured",
+                    theme_id="template-native",
+                    preset_id="consulting-async",
+                )
+                plan_v2 = {
+                    "title": "Structured Client Deck",
+                    "out_of_scope": ["Unverified estimates"],
+                    "slides": [
+                        {
+                            "slide_id": "p01",
+                            "seq": 1,
+                            "pattern_id": "P03_chart_insight",
+                            "title": "Quarterly Revenue Index",
+                            "core_message": "Q4 revenue grew 18% YoY driven by enterprise.",
+                            "audience_move": "Approve enterprise expansion.",
+                            "relationships": "quarterly YoY revenue comparison",
+                            "composition": "native column chart left and insight callout right",
+                            "visual_carrier": "chart",
+                            "fact_ids": ["w1"],
+                            "evidence_refs": [
+                                {
+                                    "fact_id": "w1",
+                                    "value": 100,
+                                    "unit": "days",
+                                    "period": "Q1",
+                                    "source_ref": "plan.csv#L2",
+                                }
+                            ],
+                        }
+                    ],
+                }
+                save_plan(ws, run_id, plan_v2)
+                confirm_plan(ws, run_id)
+
+                flow_svg = ws / "p01_chart.svg"
+                flow_svg.write_text(
+                    _valid_native_chart_svg().replace('"quarterly_revenue"', '"native_chart_slot"'),
+                    encoding="utf-8",
+                )
+                compile_slide(ws, run_id, "p01", flow_svg)
+
+                build_res = build_pptx(ws, run_id)
+                self.assertTrue(build_res["ok"])
+                self.assertEqual(build_res["pptx_structure_mode"], "structured")
+                self.assertIsNone(build_res["fallback_reason"])
+
+                rdir_struct = run_dir_for(ws, run_id)
+                bm_struct = json.loads((rdir_struct / "build_manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(bm_struct["pptx_structure_mode"], "structured")
+                self.assertIsNone(bm_struct["fallback_reason"])
+
+                from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+                compiled_prs = Presentation(build_res["output_pptx"])
+                self.assertEqual(len(compiled_prs.slides), 1)
+                self.assertGreaterEqual(len(compiled_prs.slide_masters), 1)
+                master0_shapes = list(compiled_prs.slide_masters[0].shapes)
+                self.assertTrue(
+                    any(getattr(sh, "shape_type", None) == MSO_SHAPE_TYPE.PICTURE for sh in master0_shapes),
+                    f"Expected client master logo picture on slide_masters[0], got: {[sh.name for sh in master0_shapes]}",
+                )
+                self.assertTrue(
+                    any("ACME Confidential" in (getattr(sh, "text", "") or "") for sh in master0_shapes),
+                    f"Expected client master footer text on slide_masters[0], got: {[getattr(sh, 'text', '') for sh in master0_shapes]}",
+                )
+                self.assertTrue(
+                    any(
+                        not getattr(sh, "is_placeholder", False)
+                        and getattr(sh, "shape_type", None) in {MSO_SHAPE_TYPE.AUTO_SHAPE, MSO_SHAPE_TYPE.FREEFORM}
+                        for sh in master0_shapes
+                    ),
+                    f"Expected client master geometric shape on slide_masters[0], got: {[(sh.name, getattr(sh, 'shape_type', None)) for sh in master0_shapes]}",
+                )
+                self.assertGreaterEqual(len(compiled_prs.slides[0].shapes), 1)
+
+                qa_res = run_qa_gate(ws, run_id)
+                self.assertTrue(qa_res["ok"], f"QA gate failed: {qa_res}")
+
+                run_state_struct = get_run_state(ws, run_id)
+                self.assertEqual(run_state_struct["pptx_structure_mode"], "structured")
+                self.assertIsNone(run_state_struct["fallback_reason"])
+
+                # 4. Flat fallback on v1 template (corp-default lacks design_spec.md & spec_lock.md)
+                run_flat = "run_flat_fallback"
+                init_run(
+                    ws,
+                    run_flat,
+                    template_alias="corp-default",
+                    theme_id="corp-navy",
+                    preset_id="consulting-async",
+                )
+                save_plan(ws, run_flat, plan_v2)
+                confirm_plan(ws, run_flat)
+                compile_slide(ws, run_flat, "p01", flow_svg)
+                build_flat = build_pptx(ws, run_flat)
+                self.assertTrue(build_flat["ok"])
+                self.assertEqual(build_flat["pptx_structure_mode"], "flat")
+                self.assertEqual(build_flat["fallback_reason"], "missing_structured_template_specs")
+
+                rdir_flat = run_dir_for(ws, run_flat)
+                bm_flat = json.loads((rdir_flat / "build_manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(bm_flat["pptx_structure_mode"], "flat")
+                self.assertEqual(bm_flat["fallback_reason"], "missing_structured_template_specs")
+
+                run_state_flat = get_run_state(ws, run_flat)
+                self.assertEqual(run_state_flat["pptx_structure_mode"], "flat")
+                self.assertEqual(run_state_flat["fallback_reason"], "missing_structured_template_specs")
 
 
 if __name__ == "__main__":

@@ -8,13 +8,15 @@ import json
 import re
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-REQUIRED_SCENARIOS = [f"AC-{i:02d}" for i in range(1, 26)]
+REQUIRED_SCENARIOS = [f"AC-{i:02d}" for i in range(1, 33)]
 REQUIRED_GATE_STEPS = (
     "vendor_attribution_guard",
+    "offline_deps_audit",
     "python_unittest",
     "node_plugin_contract",
     "openspec_validate",
@@ -46,6 +48,13 @@ SCENARIO_EVIDENCE_MAP = {
     "AC-23": "tests/test_qa_patch_e2e.py::TestQaPatchE2E::test_17_finding_bound_patch_rejections_and_dual_lane_rollforward_rollback",
     "AC-24": "tests/test_qa_patch_e2e.py::TestQaPatchE2E::test_15_strict_review_evidence_carry_forward_and_oscillation",
     "AC-25": "tests/test_plugin_contract.mjs::9. V3 plugin contract: ALLOWED_COMMANDS, <=250 LOC, 3-way SKILL.md parity, and get-run-state fail-closed on corrupt .review JSON",
+    "AC-26": "tests/test_qa_patch_e2e.py::TestQaPatchE2E::test_20_v4_phase1_brief_and_carrier_fidelity",
+    "AC-27": "tests/test_qa_patch_e2e.py::TestQaPatchE2E::test_20_v4_phase1_brief_and_carrier_fidelity",
+    "AC-28": "tests/test_presets_themes_distill.py::TestPresetsThemesDistill::test_11_v4_rule_pack_and_override_validation",
+    "AC-29": "tests/test_presets_themes_distill.py::TestPresetsThemesDistill::test_12_v2_distill_native_theme_and_brand_projection",
+    "AC-30": "tests/test_qa_patch_e2e.py::TestQaPatchE2E::test_21_v4_phase2_structured_build_and_flat_fallback",
+    "AC-31": "tests/test_plugin_contract.mjs::10. AC-31: V4 asset containment (get-asset) & passthrough wrappers (recall-viz, preset-shape, measure-text)",
+    "AC-32": "tests/test_qa_patch_e2e.py::TestQaPatchE2E::test_13_archive_check_payload_ascii_skill_parity_and_step_rejections",
 }
 
 
@@ -124,6 +133,100 @@ def _git_head() -> str:
         return "UNKNOWN"
 
 
+def _run_offline_deps_audit(root: Path | None = None) -> tuple[dict, str]:
+    base_root = root or ROOT
+    errors: list[str] = []
+
+    diff_proc = subprocess.run(
+        ["git", "diff", "--name-only", "third_party/ppt-master"],
+        cwd=base_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if diff_proc.returncode != 0:
+        errors.append(f"git diff failed for third_party/ppt-master: {diff_proc.stderr.strip()}")
+    elif diff_proc.stdout.strip():
+        errors.append(f"third_party/ppt-master has uncommitted git diff: {diff_proc.stdout.strip()}")
+
+    wheels_dir = base_root / "dist" / "wheels_win64"
+    if wheels_dir.is_dir():
+        forbidden = ("pymupdf", "fitz", "playwright", "skia_pathops", "skia-pathops")
+        bad_wheels = sorted(
+            p.name
+            for p in wheels_dir.iterdir()
+            if p.is_file() and any(tok in p.name.lower() for tok in forbidden)
+        )
+        if bad_wheels:
+            errors.append(f"Forbidden packages in dist/wheels_win64/: {bad_wheels}")
+
+    expected_payload: list[tuple[Path, str]] = []
+    for p in sorted((base_root / "ppt_expert_engine").glob("*.py")):
+        if p.is_file():
+            expected_payload.append((p, f"package/ppt_expert_engine/{p.name}"))
+    for subdir in ("presets", "themes", "templates"):
+        sdir = base_root / subdir
+        if sdir.is_dir():
+            for p in sorted(sdir.rglob("*")):
+                if p.is_file() and p.name != ".DS_Store" and "__pycache__" not in p.parts:
+                    expected_payload.append((p, f"package/{p.relative_to(base_root).as_posix()}"))
+    for rel in ("index.js", "package.json", "cordis.patch.yml", "skills/ppt-expert/SKILL.md"):
+        p = base_root / "plugins" / "ppt-expert" / rel
+        if p.is_file():
+            expected_payload.append((p, f"package/{rel}"))
+    for p in sorted((base_root / "scripts").glob("*.py")):
+        if p.is_file():
+            expected_payload.append((p, f"package/scripts/{p.name}"))
+
+    for tgz_name in (
+        "local-ppt-expert-win-offline-0.1.0.tgz",
+        "local-ppt-expert-full-0.1.0.tgz",
+    ):
+        tgz_path = base_root / "dist" / tgz_name
+        if not tgz_path.is_file():
+            continue
+        try:
+            with tarfile.open(tgz_path, "r:gz") as tf:
+                members = {
+                    m.name.lstrip("./"): m
+                    for m in tf.getmembers()
+                    if m.isfile()
+                }
+                missing: list[str] = []
+                mismatched: list[str] = []
+                for ws_file, member_name in expected_payload:
+                    member = members.get(member_name)
+                    if member is None:
+                        missing.append(member_name)
+                        continue
+                    fh = tf.extractfile(member)
+                    actual_bytes = fh.read() if fh is not None else b""
+                    if hashlib.sha256(actual_bytes).hexdigest() != hashlib.sha256(ws_file.read_bytes()).hexdigest():
+                        mismatched.append(member_name)
+                if missing or mismatched:
+                    parts: list[str] = []
+                    if missing:
+                        parts.append(f"missing={missing[:10]} (total {len(missing)})")
+                    if mismatched:
+                        parts.append(f"mismatched={mismatched[:10]} (total {len(mismatched)})")
+                    errors.append(f"Stale or incomplete bundle {tgz_name}: {'; '.join(parts)}")
+        except Exception as exc:
+            errors.append(f"Failed to inspect bundle {tgz_name}: {exc}")
+
+    ok = len(errors) == 0
+    stdout_msg = "offline_deps_audit: PASS" if ok else "offline_deps_audit: FAIL"
+    stderr_msg = "\n".join(errors)
+    step = {
+        "name": "offline_deps_audit",
+        "command": "internal:offline_deps_audit",
+        "returncode": 0 if ok else 1,
+        "status": "PASS" if ok else "FAIL",
+        "stdout_tail": stdout_msg[-1000:],
+        "stderr_tail": stderr_msg[-600:],
+    }
+    return step, stdout_msg + ("\n" + stderr_msg if stderr_msg else "")
+
+
 def _run_step(name: str, cmd: list[str]) -> tuple[dict, str]:
     proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=False)
     combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
@@ -150,7 +253,10 @@ def _check_scenario_passed(test_ref: str, py_output: str, node_output: str) -> b
         return False
     file_rel, cls_name, meth_name = parts
     mod_name = Path(file_rel).stem
-    pat = re.compile(rf"^{re.escape(meth_name)}\s+\({re.escape(mod_name)}\.{re.escape(cls_name)}\.{re.escape(meth_name)}\)\s+\.\.\.\s+ok\s*$", re.MULTILINE)
+    pat = re.compile(
+        rf"^{re.escape(meth_name)}\s+\({re.escape(mod_name)}\.{re.escape(cls_name)}\.{re.escape(meth_name)}\)(?:\r?\n[^\n]+)?\s+\.\.\.\s+ok\s*$",
+        re.MULTILINE,
+    )
     return bool(pat.search(py_output))
 
 
@@ -164,6 +270,7 @@ def main(argv: list[str] | None = None) -> int:
     py = sys.executable
     raw_steps = [
         _run_step("vendor_attribution_guard", [py, "third_party/ppt-master/skills/ppt-master/scripts/attribution_guard.py"]),
+        _run_offline_deps_audit(ROOT),
         _run_step("python_unittest", [py, "-m", "unittest", "discover", "-s", "tests", "-v"]),
         _run_step("node_plugin_contract", ["node", "--test", "tests/test_plugin_contract.mjs"]),
         _run_step("openspec_validate", ["openspec", "validate", "--all", "--strict"]),

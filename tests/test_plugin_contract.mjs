@@ -332,3 +332,79 @@ test("9. V3 plugin contract: ALLOWED_COMMANDS, <=250 LOC, 3-way SKILL.md parity,
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }
 });
+
+test("10. AC-31: V4 asset containment (get-asset) & passthrough wrappers (recall-viz, preset-shape, measure-text)", async () => {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "ppt-expert-v4-"));
+  try {
+    const assetOk = await plugin.runEngineCli({
+      workspaceRoot: tmpWs,
+      command: "get-asset",
+      args: ["--path", "third_party/ppt-master/skills/ppt-master/references/executor-chart.md"],
+    });
+    assert.equal(assetOk.ok, true, `get-asset failed: ${JSON.stringify(assetOk)}`);
+    assert.ok(typeof assetOk.content === "string" && assetOk.content.length > 0);
+
+    const assetDenied = await plugin.runEngineCli({
+      workspaceRoot: tmpWs,
+      command: "get-asset",
+      args: ["--path", "third_party/ppt-master/skills/ppt-master/scripts/visualization_recall.py"],
+    });
+    assert.equal(assetDenied.ok, false);
+    assert.equal(assetDenied.error_code, "INVALID_PATH");
+
+    const recallRes = await plugin.runEngineCli({
+      workspaceRoot: tmpWs,
+      command: "recall-viz",
+      args: ["--subcmd", "recall", "--page", "p01", "--tag", "revenue", "--tag", "trend", "--tag", "comparison"],
+    });
+    assert.equal(recallRes.ok, true, `recall-viz failed: ${JSON.stringify(recallRes)}`);
+
+    const shapeRes = await plugin.runEngineCli({
+      workspaceRoot: tmpWs,
+      command: "preset-shape",
+      args: ["--workspace", tmpWs, "--subcmd", "list"],
+    });
+    assert.equal(shapeRes.ok, true, `preset-shape list failed: ${JSON.stringify(shapeRes)}`);
+
+    const measureRes = await plugin.runEngineCli({
+      workspaceRoot: tmpWs,
+      command: "measure-text",
+      args: ["--workspace", tmpWs, "--subcmd", "measure", "--size", "16", "--json", "Revenue"],
+    });
+    assert.equal(measureRes.ok, true, `measure-text measure failed: ${JSON.stringify(measureRes)}`);
+
+    const measureStFail = await plugin.runEngineCli({
+      workspaceRoot: tmpWs,
+      command: "measure-text",
+      args: ["--workspace", tmpWs, "--subcmd", "measure", "--size", "16", "--st"],
+    });
+    assert.equal(measureStFail.ok, false);
+    assert.equal(measureStFail.error_code, "INVALID_ARGUMENTS");
+
+    const batchStdinFail = await plugin.runEngineCli({
+      workspaceRoot: tmpWs,
+      command: "preset-shape",
+      args: ["--workspace", tmpWs, "render-batch", "--input", "-"],
+    });
+    assert.equal(batchStdinFail.ok, false);
+    assert.equal(batchStdinFail.error_code, "INVALID_ARGUMENTS");
+
+    const batchAbbrevStdinFail = await plugin.runEngineCli({
+      workspaceRoot: tmpWs,
+      command: "preset-shape",
+      args: ["--workspace", tmpWs, "render-batch", "--in=-"],
+    });
+    assert.equal(batchAbbrevStdinFail.ok, false);
+    assert.equal(batchAbbrevStdinFail.error_code, "INVALID_ARGUMENTS");
+
+    const calibratePresetsFail = await plugin.runEngineCli({
+      workspaceRoot: repoRoot,
+      command: "measure-text",
+      args: ["--workspace", repoRoot, "calibrate", "presets"],
+    });
+    assert.equal(calibratePresetsFail.ok, false);
+    assert.equal(calibratePresetsFail.error_code, "INVALID_PATH");
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});

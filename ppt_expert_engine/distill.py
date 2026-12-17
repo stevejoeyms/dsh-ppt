@@ -7,11 +7,13 @@ import json
 import os
 import re
 import shutil
+import uuid
 from pathlib import Path
 from typing import Any
 
 import yaml
 from pptx import Presentation
+from pptx.enum.dml import MSO_COLOR_TYPE, MSO_FILL, MSO_THEME_COLOR
 
 from .errors import EngineError
 from .security import (
@@ -203,34 +205,37 @@ def _render_anchor_a_svg(tokens: dict[str, Any]) -> str:
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080"
      data-pptx-master="master_01" data-pptx-master-name="Corp Master"
-     data-pptx-layout="layout_body_cards" data-pptx-layout-name="Body Cards Anchor A">
+     data-pptx-layout="layout_body_columns" data-pptx-layout-name="Swiss Minimal Columns Anchor A">
   <rect id="bg_canvas" x="0" y="0" width="1920" height="1080" fill="#FFFFFF" />
   <g id="zone_nav_bar" data-pptx-bounds="{z['nav_bar']['x']},{z['nav_bar']['y']},{z['nav_bar']['w']},{z['nav_bar']['h']}">
     <text x="{z['nav_bar']['x']}" y="{z['nav_bar']['y'] + 20}" font-family="{ff}" font-size="14" fill="#64748B">SECTION 01 | CORE CAPABILITY</text>
   </g>
   <g id="zone_status_badge" data-pptx-bounds="{z['status_badge']['x']},{z['status_badge']['y']},{z['status_badge']['w']},{z['status_badge']['h']}">
-    <rect x="{z['status_badge']['x']}" y="{z['status_badge']['y']}" width="{z['status_badge']['w']}" height="{z['status_badge']['h']}"
-          rx="4" fill="#F4F6F9" stroke="#CBD5E1" stroke-width="1" />
+    <line x1="{z['status_badge']['x']}" y1="{z['status_badge']['y'] + 28}" x2="{z['status_badge']['x'] + z['status_badge']['w']}" y2="{z['status_badge']['y'] + 28}" stroke="#CBD5E1" stroke-width="1" />
     <text x="{z['status_badge']['x'] + 16}" y="{z['status_badge']['y'] + 21}" font-family="{ff}" font-size="14" fill="#475569">Illustrative</text>
   </g>
   <g id="zone_title_band" data-pptx-bounds="{z['title_band']['x']},{z['title_band']['y']},{z['title_band']['w']},{z['title_band']['h']}">
-    <text x="{z['title_band']['x']}" y="{z['title_band']['y'] + 38}" font-family="{ff}" font-size="30" font-weight="bold" fill="#1A202C">Neutral Anchor A: Structured Three-Pillar Summary</text>
+    <text x="{z['title_band']['x']}" y="{z['title_band']['y'] + 38}" font-family="{ff}" font-size="30" font-weight="bold" fill="#1A202C">Neutral Anchor A: Fine-Line Three-Column Synthesis</text>
   </g>
   <g id="zone_subtitle_scope" data-pptx-bounds="{z['subtitle_scope']['x']},{z['subtitle_scope']['y']},{z['subtitle_scope']['w']},{z['subtitle_scope']['h']}">
     <text x="{z['subtitle_scope']['x']}" y="{z['subtitle_scope']['y'] + 22}" font-family="{ff}" font-size="16" fill="#4A5568">Scope: Neutral benchmark sample | Unit: Index | Period: FY26</text>
+    <line x1="{z['subtitle_scope']['x']}" y1="{z['subtitle_scope']['y'] + 38}" x2="{z['subtitle_scope']['x'] + z['subtitle_scope']['w']}" y2="{z['subtitle_scope']['y'] + 38}" stroke="#E2E8F0" stroke-width="1" />
   </g>
   <g id="zone_canvas_body" data-pptx-bounds="{z['canvas_body']['x']},{z['canvas_body']['y']},{z['canvas_body']['w']},{z['canvas_body']['h']}">
-    <rect x="80" y="216" width="560" height="720" rx="8" fill="#F4F6F9" stroke="#E2E8F0" stroke-width="1" />
-    <text x="112" y="268" font-family="{ff}" font-size="22" font-weight="bold" fill="#1B4B8A">01. Dimension Alpha</text>
-    <text x="112" y="316" font-family="{ff}" font-size="18" fill="#1A202C">Primary evidence with neutral text.</text>
-    <rect x="680" y="216" width="560" height="720" rx="8" fill="#F4F6F9" stroke="#E2E8F0" stroke-width="1" />
-    <text x="712" y="268" font-family="{ff}" font-size="22" font-weight="bold" fill="#1B4B8A">02. Dimension Beta</text>
-    <text x="712" y="316" font-family="{ff}" font-size="18" fill="#1A202C">Balanced comparison with clean spacing.</text>
-    <rect x="1280" y="216" width="560" height="720" rx="8" fill="#F4F6F9" stroke="#E2E8F0" stroke-width="1" />
-    <text x="1312" y="268" font-family="{ff}" font-size="22" font-weight="bold" fill="#1B4B8A">03. Dimension Gamma</text>
-    <text x="1312" y="316" font-family="{ff}" font-size="18" fill="#1A202C">Third pillar keeps 15-25% whitespace.</text>
+    <line x1="80" y1="224" x2="620" y2="224" stroke="#1B4B8A" stroke-width="3" />
+    <text x="80" y="268" font-family="{ff}" font-size="22" font-weight="bold" fill="#1B4B8A">01. Dimension Alpha</text>
+    <text x="80" y="316" font-family="{ff}" font-size="18" fill="#1A202C">Primary evidence with neutral text.</text>
+    <line x1="650" y1="224" x2="650" y2="920" stroke="#E2E8F0" stroke-width="1" />
+    <line x1="680" y1="224" x2="1220" y2="224" stroke="#1B4B8A" stroke-width="3" />
+    <text x="680" y="268" font-family="{ff}" font-size="22" font-weight="bold" fill="#1B4B8A">02. Dimension Beta</text>
+    <text x="680" y="316" font-family="{ff}" font-size="18" fill="#1A202C">Balanced comparison with clean spacing.</text>
+    <line x1="1250" y1="224" x2="1250" y2="920" stroke="#E2E8F0" stroke-width="1" />
+    <line x1="1280" y1="224" x2="1840" y2="224" stroke="#1B4B8A" stroke-width="3" />
+    <text x="1280" y="268" font-family="{ff}" font-size="22" font-weight="bold" fill="#1B4B8A">03. Dimension Gamma</text>
+    <text x="1280" y="316" font-family="{ff}" font-size="18" fill="#1A202C">Third pillar keeps 15-25% whitespace.</text>
   </g>
   <g id="zone_footer_source" data-pptx-bounds="{z['footer_source']['x']},{z['footer_source']['y']},{z['footer_source']['w']},{z['footer_source']['h']}">
+    <line x1="{z['footer_source']['x']}" y1="{z['footer_source']['y'] - 6}" x2="{z['footer_source']['x'] + z['footer_source']['w']}" y2="{z['footer_source']['y'] - 6}" stroke="#E2E8F0" stroke-width="1" />
     <text x="{z['footer_source']['x']}" y="{z['footer_source']['y'] + 22}" font-family="{ff}" font-size="13" fill="#64748B">Note: Synthetic anchor only. Source: Internal Benchmark Model</text>
   </g>
 </svg>
@@ -249,8 +254,7 @@ def _render_anchor_b_svg(tokens: dict[str, Any]) -> str:
     <text x="{z['nav_bar']['x']}" y="{z['nav_bar']['y'] + 20}" font-family="{ff}" font-size="14" fill="#64748B">SECTION 02 | QUANTITATIVE EVIDENCE</text>
   </g>
   <g id="zone_status_badge" data-pptx-bounds="{z['status_badge']['x']},{z['status_badge']['y']},{z['status_badge']['w']},{z['status_badge']['h']}">
-    <rect x="{z['status_badge']['x']}" y="{z['status_badge']['y']}" width="{z['status_badge']['w']}" height="{z['status_badge']['h']}"
-          rx="4" fill="#F4F6F9" stroke="#CBD5E1" stroke-width="1" />
+    <line x1="{z['status_badge']['x']}" y1="{z['status_badge']['y'] + 28}" x2="{z['status_badge']['x'] + z['status_badge']['w']}" y2="{z['status_badge']['y'] + 28}" stroke="#CBD5E1" stroke-width="1" />
     <text x="{z['status_badge']['x'] + 16}" y="{z['status_badge']['y'] + 21}" font-family="{ff}" font-size="14" fill="#475569">Illustrative</text>
   </g>
   <g id="zone_title_band" data-pptx-bounds="{z['title_band']['x']},{z['title_band']['y']},{z['title_band']['w']},{z['title_band']['h']}">
@@ -258,9 +262,9 @@ def _render_anchor_b_svg(tokens: dict[str, Any]) -> str:
   </g>
   <g id="zone_subtitle_scope" data-pptx-bounds="{z['subtitle_scope']['x']},{z['subtitle_scope']['y']},{z['subtitle_scope']['w']},{z['subtitle_scope']['h']}">
     <text x="{z['subtitle_scope']['x']}" y="{z['subtitle_scope']['y'] + 22}" font-family="{ff}" font-size="16" fill="#4A5568">Metric: Synthetic Index (0-100) | Sample n=100 | Period: Q1-Q4</text>
+    <line x1="{z['subtitle_scope']['x']}" y1="{z['subtitle_scope']['y'] + 38}" x2="{z['subtitle_scope']['x'] + z['subtitle_scope']['w']}" y2="{z['subtitle_scope']['y'] + 38}" stroke="#E2E8F0" stroke-width="1" />
   </g>
   <g id="zone_canvas_body" data-pptx-bounds="{z['canvas_body']['x']},{z['canvas_body']['y']},{z['canvas_body']['w']},{z['canvas_body']['h']}">
-    <rect x="80" y="216" width="1140" height="720" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1" />
     <line x1="160" y1="840" x2="1140" y2="840" stroke="#475569" stroke-width="2" />
     <rect x="240" y="540" width="120" height="300" fill="#94A3B8" />
     <text x="275" y="520" font-family="{ff}" font-size="18" fill="#1A202C">45</text>
@@ -270,11 +274,13 @@ def _render_anchor_b_svg(tokens: dict[str, Any]) -> str:
     <text x="715" y="320" font-family="{ff}" font-size="18" font-weight="bold" fill="#1B4B8A">75</text>
     <rect x="900" y="280" width="120" height="560" fill="#1E6F50" />
     <text x="930" y="260" font-family="{ff}" font-size="18" font-weight="bold" fill="#1E6F50">+84</text>
-    <rect x="1260" y="216" width="580" height="720" rx="8" fill="#F4F6F9" stroke="#CBD5E1" stroke-width="1" />
-    <text x="1296" y="276" font-family="{ff}" font-size="22" font-weight="bold" fill="#1B4B8A">Key Insight Callout</text>
-    <text x="1296" y="330" font-family="{ff}" font-size="18" fill="#1A202C">Direct callout highlights Q4 (+84).</text>
+    <line x1="1240" y1="224" x2="1240" y2="920" stroke="#CBD5E1" stroke-width="1" />
+    <line x1="1280" y1="224" x2="1840" y2="224" stroke="#1B4B8A" stroke-width="3" />
+    <text x="1280" y="276" font-family="{ff}" font-size="22" font-weight="bold" fill="#1B4B8A">Key Insight Callout</text>
+    <text x="1280" y="330" font-family="{ff}" font-size="18" fill="#1A202C">Direct callout highlights Q4 (+84).</text>
   </g>
   <g id="zone_footer_source" data-pptx-bounds="{z['footer_source']['x']},{z['footer_source']['y']},{z['footer_source']['w']},{z['footer_source']['h']}">
+    <line x1="{z['footer_source']['x']}" y1="{z['footer_source']['y'] - 6}" x2="{z['footer_source']['x'] + z['footer_source']['w']}" y2="{z['footer_source']['y'] - 6}" stroke="#E2E8F0" stroke-width="1" />
     <text x="{z['footer_source']['x']}" y="{z['footer_source']['y'] + 22}" font-family="{ff}" font-size="13" fill="#64748B">1. Zero-baseline preserved. Source: Synthetic Benchmark Dataset</text>
   </g>
 </svg>
@@ -296,6 +302,320 @@ template_alias: "{alias}"
 | --- | --- | --- |
 | 1 | `anchor_a.svg` | Neutral Three-Pillar Content Anchor |
 | 2 | `anchor_b.svg` | Neutral Quantitative Insight Anchor |
+"""
+
+
+def _norm_hex_color(raw: Any, fallback: str) -> str:
+    if isinstance(raw, str):
+        val = raw.strip()
+        if re.fullmatch(r"#[0-9A-Fa-f]{6}", val):
+            return val.upper()
+    return fallback
+
+
+def _parse_hex_rgb(hex_color: str) -> tuple[int, int, int]:
+    h = hex_color.lstrip("#")
+    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+
+def _is_chromatic_rgb(rgb: tuple[int, int, int]) -> bool:
+    return (max(rgb) - min(rgb)) > 30
+
+
+def _is_bg_neutral_rgb(rgb: tuple[int, int, int]) -> bool:
+    return min(rgb) >= 235 and (max(rgb) - min(rgb)) <= 20
+
+
+def _extract_solid_fill_rgb(fill_obj: Any) -> tuple[int, int, int] | None:
+    try:
+        if getattr(fill_obj, "type", None) != MSO_FILL.SOLID:
+            return None
+        fc = fill_obj.fore_color
+        if fc.type == MSO_COLOR_TYPE.RGB and fc.rgb is not None:
+            return (int(fc.rgb[0]), int(fc.rgb[1]), int(fc.rgb[2]))
+        if fc.type == MSO_COLOR_TYPE.SCHEME:
+            tc = fc.theme_color
+            if tc in {
+                MSO_THEME_COLOR.ACCENT_1,
+                MSO_THEME_COLOR.ACCENT_2,
+                MSO_THEME_COLOR.ACCENT_3,
+                MSO_THEME_COLOR.ACCENT_4,
+                MSO_THEME_COLOR.ACCENT_5,
+                MSO_THEME_COLOR.ACCENT_6,
+            }:
+                return (27, 75, 138)
+            if tc in {MSO_THEME_COLOR.BACKGROUND_1, MSO_THEME_COLOR.LIGHT_1}:
+                return (255, 255, 255)
+            if tc in {
+                MSO_THEME_COLOR.BACKGROUND_2,
+                MSO_THEME_COLOR.LIGHT_2,
+                MSO_THEME_COLOR.DARK_1,
+                MSO_THEME_COLOR.DARK_2,
+                MSO_THEME_COLOR.TEXT_1,
+                MSO_THEME_COLOR.TEXT_2,
+            }:
+                return (128, 128, 128)
+    except Exception:
+        return None
+    return None
+
+
+def _estimate_native_budget_ratio(prs: Presentation | None, bg_hex: str) -> dict[str, int]:
+    """Estimate 75-20-5 budget_ratio from actual source PPTX background and shape fills."""
+    if _is_chromatic_rgb(_parse_hex_rgb(bg_hex)):
+        return {"bg_neutral": 0, "neutral": 0, "accent": 100}
+
+    if prs is None or not getattr(prs, "slide_width", 0) or not getattr(prs, "slide_height", 0):
+        return {"bg_neutral": 75, "neutral": 20, "accent": 5}
+
+    slide_area = float(prs.slide_width * prs.slide_height)
+    slides = list(prs.slides)
+    containers: list[Any] = slides if slides else (list(prs.slide_masters[:1]) if prs.slide_masters else [])
+    if not containers:
+        return {"bg_neutral": 75, "neutral": 20, "accent": 5}
+
+    accent_fracs: list[float] = []
+    neutral_fracs: list[float] = []
+    for container in containers:
+        accent_area = 0.0
+        neutral_area = 0.0
+        bg_rgb = _extract_solid_fill_rgb(getattr(getattr(container, "background", None), "fill", None))
+        if bg_rgb is None and hasattr(container, "slide_layout"):
+            bg_rgb = _extract_solid_fill_rgb(getattr(getattr(container.slide_layout, "background", None), "fill", None))
+            if bg_rgb is None and hasattr(container.slide_layout, "slide_master"):
+                bg_rgb = _extract_solid_fill_rgb(
+                    getattr(getattr(container.slide_layout.slide_master, "background", None), "fill", None)
+                )
+        if bg_rgb is not None:
+            if _is_chromatic_rgb(bg_rgb):
+                accent_area = slide_area
+            elif not _is_bg_neutral_rgb(bg_rgb):
+                neutral_area = slide_area
+
+        shape_sources = list(container.shapes)
+        if hasattr(container, "slide_layout") and hasattr(container.slide_layout, "slide_master"):
+            shape_sources.extend(container.slide_layout.slide_master.shapes)
+
+        for sh in shape_sources:
+            if getattr(sh, "is_placeholder", False):
+                continue
+            w = float(getattr(sh, "width", 0) or 0)
+            h = float(getattr(sh, "height", 0) or 0)
+            area = max(0.0, w * h)
+            if area <= 0.0:
+                continue
+            rgb = _extract_solid_fill_rgb(getattr(sh, "fill", None))
+            if rgb is None:
+                continue
+            if _is_chromatic_rgb(rgb):
+                accent_area += area
+            elif not _is_bg_neutral_rgb(rgb):
+                neutral_area += area
+
+        a_frac = min(1.0, accent_area / slide_area)
+        n_frac = min(1.0 - a_frac, neutral_area / slide_area)
+        accent_fracs.append(a_frac)
+        neutral_fracs.append(n_frac)
+
+    avg_accent = sum(accent_fracs) / len(accent_fracs)
+    avg_neutral = sum(neutral_fracs) / len(neutral_fracs)
+    if avg_accent == 0.0 and avg_neutral == 0.0:
+        return {"bg_neutral": 75, "neutral": 20, "accent": 5}
+
+    accent_pct = min(100, max(0, int(round(avg_accent * 100))))
+    neutral_pct = min(100 - accent_pct, max(0, int(round(avg_neutral * 100))))
+    bg_neutral_pct = 100 - accent_pct - neutral_pct
+    return {"bg_neutral": bg_neutral_pct, "neutral": neutral_pct, "accent": accent_pct}
+
+
+def _build_native_theme(
+    alias: str,
+    manifest: dict[str, Any],
+    prs: Presentation | None = None,
+) -> dict[str, Any]:
+    """Project source PPTX theme colors and fill budget into native_theme.json."""
+    raw_colors = ((manifest.get("theme") or {}).get("colors")) or {}
+    bg = _norm_hex_color(raw_colors.get("lt1"), "#FFFFFF")
+    surface = _norm_hex_color(raw_colors.get("lt2"), "#F4F6F9")
+    text_primary = _norm_hex_color(raw_colors.get("dk1"), "#1A202C")
+    text_muted = _norm_hex_color(raw_colors.get("dk2"), "#4A5568")
+    accent = _norm_hex_color(raw_colors.get("accent1"), "#1B4B8A")
+
+    series: list[str] = []
+    for k in ("accent1", "accent2", "accent3", "accent4", "accent5", "accent6"):
+        c = _norm_hex_color(raw_colors.get(k), "")
+        if c and c not in series:
+            series.append(c)
+    for fallback_c in ("#1B4B8A", "#64748B", "#0F766E", "#CBD5E1"):
+        if len(series) >= 2:
+            break
+        if fallback_c not in series:
+            series.append(fallback_c)
+    series = series[:6]
+
+    return {
+        "theme_id": "template-native",
+        "display_name": f"{alias} Native Theme",
+        "color_slots": {
+            "bg": bg,
+            "surface": surface,
+            "text_primary": text_primary,
+            "text_muted": text_muted,
+            "accent": accent,
+            "ibcs_pos": "#1E6F50",
+            "ibcs_neg": "#B83227",
+            "ibcs_neutral": "#718096",
+            "series": series,
+        },
+        "budget_ratio": _estimate_native_budget_ratio(prs, bg),
+        "dual_encoding": {
+            "ibcs_pos_symbol": "+",
+            "ibcs_neg_symbol": "-",
+            "use_pattern_for_forecast": True,
+            "series_patterns_or_markers": True,
+        },
+        "brand_compliance": {
+            "color_status": "approx",
+            "source_reference": None,
+            "logo_policy": "none",
+            "rights_note": "Extracted from source PPTX theme colors",
+        },
+    }
+
+
+def _synthesize_workspace_design_spec_md(
+    alias: str,
+    catalog: list[dict[str, Any]],
+    typography: dict[str, Any],
+    native_theme: dict[str, Any],
+) -> str:
+    slots = native_theme["color_slots"]
+    rows = "\n".join(
+        f"| {item['layout_id']} | {item['name']} | {item['mapped_pattern']} | {item['tier']} |"
+        for item in catalog[:32]
+    )
+    if not rows:
+        rows = "| m0_l0 | Default Layout | P02_exec_summary | core |"
+    return f"""---
+native_structure_mode: structured
+canvas_viewbox: "0 0 1920 1080"
+template_alias: "{alias}"
+---
+
+# Design Specification: {alias}
+
+## I. Visual & Typography Baseline
+- **Canvas**: 1920x1080 (16:9)
+- **Font Stack**: `{typography['svg_font_family']}` (Latin: `{typography['latin']}`, Win EA: `{typography['ea_win']}`, Mac EA: `{typography['ea_mac']}`)
+- **Native Colors**: bg `{slots['bg']}`, surface `{slots['surface']}`, text `{slots['text_primary']}`, muted `{slots['text_muted']}`, accent `{slots['accent']}`
+
+## II. Native Layout Catalog
+
+| Layout ID | Name | Mapped Pattern | Tier |
+| --- | --- | --- | --- |
+{rows}
+"""
+
+
+def _synthesize_workspace_spec_lock_md(
+    alias: str,
+    catalog: list[dict[str, Any]],
+    typography: dict[str, Any],
+    native_theme: dict[str, Any],
+    manifest: dict[str, Any],
+) -> str:
+    slots = native_theme["color_slots"]
+    ff = typography["svg_font_family"]
+    masters_raw = manifest.get("masters") or []
+    master_lines = []
+    seen_masters: set[str] = set()
+    for idx, m in enumerate(masters_raw):
+        m_key = f"master-{idx}"
+        m_name = str(m.get("displayName") or m.get("name") or f"Master {idx}").strip()
+        if m_key not in seen_masters:
+            seen_masters.add(m_key)
+            master_lines.append(f"- {m_key}: {m_name}")
+    if not master_lines:
+        for item in catalog:
+            m_key = f"master-{item['master_index']}"
+            if m_key not in seen_masters:
+                seen_masters.add(m_key)
+                master_lines.append(f"- {m_key}: Master {item['master_index']}")
+    if not master_lines:
+        master_lines.append("- master-0: Default Master")
+
+    layout_lines = [
+        f"- {item['layout_id']}: master-{item['master_index']} | {item['name']} | {item['mapped_pattern']}"
+        for item in catalog
+    ]
+    if not layout_lines:
+        layout_lines.append("- m0_l0: master-0 | Default Layout | P02_exec_summary")
+
+    first_layout_id = catalog[0]["layout_id"] if catalog else "m0_l0"
+    return f"""<!-- ppt-master-schema: spec-lock/v1 -->
+# Execution Lock
+
+## communication
+- primary_language: zh-CN
+- audience: Executive Stakeholders
+- objective: Present structured evidence while preserving native template masters.
+- core_message: {alias} structured native template deck
+
+## canvas
+- format: 16:9
+- viewBox: 0 0 1920 1080
+
+## mode
+- mode: custom
+- mode_behavior: Consulting structured communication
+
+## visual_style
+- visual_style: swiss-minimal
+
+## typography
+- font_family: {ff}
+- title_family: {ff}
+- body_family: {ff}
+- title: 40
+- subtitle: 21
+- body: 19
+- footnote: 14
+
+## colors
+- bg: {slots['bg']}
+- secondary_bg: {slots['surface']}
+- text: {slots['text_primary']}
+- text_secondary: {slots['text_muted']}
+- primary: {slots['accent']}
+- accent: {slots['accent']}
+
+## icons
+- library: none
+- inventory: none
+
+## page_rhythm
+- P01: anchor
+
+## pptx_structure
+- mode: structured
+- template_reuse_scope: layout
+- template_adherence: strict
+
+## pptx_masters
+{chr(10).join(master_lines)}
+
+## pptx_layouts
+{chr(10).join(layout_lines)}
+
+## page_pptx_layouts
+- P01: {first_layout_id}
+
+## page_layouts
+- P01: {first_layout_id}
+
+## forbidden
+- `mask`, `<style>`, `class`, external CSS, `<foreignObject>`, `textPath`, `@font-face`, `<animate*>`, `<set>`, `<script>` / event attributes, `<iframe>`
+- HTML named entities in text; write typography as raw Unicode and escape XML reserved characters
 """
 
 
@@ -324,28 +644,14 @@ def distill_template(
             f"Template alias '{alias}' already exists. Pass --force to replace.",
         )
 
-    staging_dir = t_root / ".staging" / f"{alias}.{os.getpid()}"
-    backup_dir = t_root / ".backup" / f"{alias}.{os.getpid()}"
+    run_suffix = f"{alias}.{os.getpid()}.{uuid.uuid4().hex[:6]}"
+    staging_dir = t_root / ".staging" / run_suffix
+    backup_dir = t_root / ".backup" / run_suffix
     if staging_dir.exists():
         shutil.rmtree(staging_dir)
     staging_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        # Step 1: Invoke ppt-master pptx_template_import.py (--manifest-only) for inspection
-        import_dir = staging_dir / "_import_work"
-        imp_proc = run_ppt_master_script(
-            "pptx_template_import.py",
-            [str(src_path), "-o", str(import_dir), "--manifest-only"],
-            cwd=staging_dir,
-            check_attribution=False,
-        )
-        if imp_proc.returncode != 0:
-            raise EngineError(
-                "DISTILL_FAILED",
-                "ppt-master pptx_template_import.py failed.",
-                {"stderr": imp_proc.stderr.strip()[-400:]},
-            )
-
         try:
             prs = Presentation(str(src_path))
         except Exception as exc:
@@ -358,6 +664,44 @@ def distill_template(
                 "UNSUPPORTED_ASPECT_RATIO",
                 f"Only 16:9 templates are supported by distillation (got {sw}x{sh} EMU).",
             )
+
+        # Step 1: Invoke ppt-master pptx_template_import.py (full native workspace extraction)
+        import_dir = staging_dir / "_import_work"
+        imp_proc = run_ppt_master_script(
+            "pptx_template_import.py",
+            [str(src_path), "-o", str(import_dir)],
+            cwd=staging_dir,
+            check_attribution=False,
+        )
+        if imp_proc.returncode != 0:
+            raise EngineError(
+                "DISTILL_FAILED",
+                "ppt-master pptx_template_import.py failed.",
+                {"stderr": imp_proc.stderr.strip()[-400:]},
+            )
+
+        # Preserve native template workspace artifacts from import_dir
+        for sub_name in ("analysis", "svg", "authoring-svg", "images", "icons", "templates"):
+            src_sub = import_dir / sub_name
+            if src_sub.is_dir():
+                dst_sub = staging_dir / sub_name
+                if dst_sub.exists():
+                    shutil.rmtree(dst_sub)
+                shutil.copytree(src_sub, dst_sub)
+
+        if not (staging_dir / "templates").exists() and (staging_dir / "svg").is_dir():
+            tpl_dir = staging_dir / "templates"
+            tpl_dir.mkdir(parents=True, exist_ok=True)
+            for svg_file in sorted((staging_dir / "svg").glob("*.svg")):
+                shutil.copy2(svg_file, tpl_dir / svg_file.name)
+
+        manifest_file = staging_dir / "analysis" / "manifest.json"
+        manifest: dict[str, Any] = {}
+        if manifest_file.is_file():
+            try:
+                manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                manifest = {}
 
         observed_fonts = _extract_observed_fonts(prs)
         typography = _build_safe_font_stack(observed_fonts)
@@ -387,16 +731,17 @@ def distill_template(
             "anchors_policy_version": "1.0",
         }
         tokens_hash = canonical_sha256(tokens_immutable)
-        tokens_doc = {
+        tokens_base_doc = {
             **tokens_immutable,
-            "default_theme": "corp-navy",
+            "tokens_schema_version": "2.0",
+            "default_theme": "template-native",
             "observed_source_fonts": typography["observed_source_fonts"],
             "tokens_hash": tokens_hash,
         }
-        atomic_write_json(staging_dir / "tokens.json", tokens_doc)
 
         # Step 3: Layout catalog deduplication & mapping to 16 core patterns
-        catalog, total_raw = _catalog_layouts(Presentation(str(src_path)))
+        src_prs_for_catalog = Presentation(str(src_path))
+        catalog, total_raw = _catalog_layouts(src_prs_for_catalog)
         atomic_write_yaml(
             staging_dir / "layout_catalog.yaml",
             {
@@ -407,6 +752,29 @@ def distill_template(
             },
         )
 
+        # Step 3b: Native theme extraction + workspace design_spec.md & spec_lock.md
+        native_theme = _build_native_theme(alias, manifest, prs=src_prs_for_catalog)
+        native_theme_path = staging_dir / "native_theme.json"
+        atomic_write_json(native_theme_path, native_theme)
+
+        imp_design_spec = import_dir / "design_spec.md"
+        design_spec_text = (
+            imp_design_spec.read_text(encoding="utf-8")
+            if imp_design_spec.is_file()
+            else _synthesize_workspace_design_spec_md(alias, catalog, typography, native_theme)
+        )
+        design_spec_path = staging_dir / "design_spec.md"
+        atomic_write_text(design_spec_path, design_spec_text)
+
+        imp_spec_lock = import_dir / "spec_lock.md"
+        spec_lock_text = (
+            imp_spec_lock.read_text(encoding="utf-8")
+            if imp_spec_lock.is_file()
+            else _synthesize_workspace_spec_lock_md(alias, catalog, typography, native_theme, manifest)
+        )
+        spec_lock_path = staging_dir / "spec_lock.md"
+        atomic_write_text(spec_lock_path, spec_lock_text)
+
         # Step 4: Concise style_card.md
         style_card = (
             f"# Style Card: {alias}\n\n"
@@ -414,15 +782,15 @@ def distill_template(
             f"- **Canvas**: 1920x1080 (16:9), 12-col grid, 8px step\n"
             f"- **Font Family**: `{typography['svg_font_family']}` (12% text box width margin)\n"
             f"- **6 Fixed Zones**: `nav_bar`, `status_badge`, `title_band`, `subtitle_scope`, `canvas_body`, `footer_source`\n"
-            f"- **Default Theme**: `corp-navy` (swappable via `--theme`)\n"
+            f"- **Default Theme**: `template-native` (swappable via `--theme`)\n"
         )
         atomic_write_text(staging_dir / "style_card.md", style_card)
 
         # Step 5: Certified orthogonal neutral anchors A/B + design_spec.md + policy.yaml
         anchors_dir = staging_dir / "anchors"
         anchors_dir.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(anchors_dir / "anchor_a.svg", _render_anchor_a_svg(tokens_doc))
-        atomic_write_text(anchors_dir / "anchor_b.svg", _render_anchor_b_svg(tokens_doc))
+        atomic_write_text(anchors_dir / "anchor_a.svg", _render_anchor_a_svg(tokens_base_doc))
+        atomic_write_text(anchors_dir / "anchor_b.svg", _render_anchor_b_svg(tokens_base_doc))
         atomic_write_text(anchors_dir / "design_spec.md", _anchors_design_spec_md(alias))
         atomic_write_yaml(
             anchors_dir / "policy.yaml",
@@ -433,7 +801,6 @@ def distill_template(
                 "inherit_whitelist": [
                     "zones_6_coordinates",
                     "font_hierarchy",
-                    "card_border_and_padding_rhythm",
                     "whitespace_balance",
                 ],
                 "inherit_blacklist": [
@@ -466,7 +833,7 @@ def distill_template(
 
         anchor_lint = lint_pre_svgs(
             [anchors_dir / "anchor_a.svg", anchors_dir / "anchor_b.svg"],
-            {"zones_6": tokens_doc["zones_6"], "typography": tokens_doc["typography"]},
+            {"zones_6": tokens_base_doc["zones_6"], "typography": tokens_base_doc["typography"]},
             run_vendor_checker=False,
         )
         if not anchor_lint["ok"]:
@@ -484,7 +851,15 @@ def distill_template(
             "layout_catalog_sha256": _sha256_file(staging_dir / "layout_catalog.yaml"),
             "anchor_a_sha256": _sha256_file(anchors_dir / "anchor_a.svg"),
             "anchor_b_sha256": _sha256_file(anchors_dir / "anchor_b.svg"),
+            "design_spec_sha256": _sha256_file(design_spec_path),
+            "spec_lock_sha256": _sha256_file(spec_lock_path),
+            "native_theme_sha256": _sha256_file(native_theme_path),
         }
+        tokens_doc = {
+            **tokens_base_doc,
+            "asset_hashes": asset_hashes,
+        }
+        atomic_write_json(staging_dir / "tokens.json", tokens_doc)
 
         # Transactional swap + registry update with rollback on failure
         had_existing = target_dir.exists()
@@ -500,7 +875,7 @@ def distill_template(
             reg.setdefault("templates", {})[alias] = {
                 "alias": alias,
                 "tokens_hash": tokens_hash,
-                "default_theme": "corp-navy",
+                "default_theme": "template-native",
                 "unique_layout_count": len(catalog),
                 "anchor_a_svg": f"templates/{alias}/anchors/anchor_a.svg",
                 "anchor_b_svg": f"templates/{alias}/anchors/anchor_b.svg",

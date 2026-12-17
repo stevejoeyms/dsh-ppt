@@ -12,7 +12,7 @@ patterns:
     name: "执行摘要页（Executive Summary）"
     task: "顶部一句话核心主旨 + 下方 3-4 栏支撑论点"
     relation: synthesis
-    carrier: "顶部主旨带 + 3-4 栏编号卡片"
+    carrier: "顶部主旨带 + 细线分割 3-4 栏论点（禁默认圆角方格卡片）"
     failure_boundary: "每栏 <= 4-5 行；严禁写成无结论的目录"
   - id: P03_chart_insight
     category: consulting
@@ -54,8 +54,8 @@ patterns:
     name: "KPI 经营复盘看板"
     task: "核心指标概览 + 深度归因"
     relation: monitoring
-    carrier: "顶部 4-6 张大数字卡（含趋势/Sparkline）+ 下方归因面板"
-    failure_boundary: "严格限 4-6 卡；超过 6 卡必须改用降噪表格"
+    carrier: "顶部 KPI 细线指标带（含趋势/Sparkline，<=4-6 指标）+ 下方归因图表/降噪表"
+    failure_boundary: "严格限 4-6 项指标；超过 6 项必须改用降噪表格"
   - id: P09_current_vs_target
     category: consulting
     name: "现状 vs 目标双栏对比"
@@ -96,7 +96,7 @@ patterns:
     name: "概念 / 机制拆解页"
     task: "一句话定义 + 原理示意图 + 类比/边界"
     relation: explanation
-    carrier: "定义框 + 机制图 + 边界卡片"
+    carrier: "一句话定义带 + 机制拓扑/流程图 + 边界说明栏"
     failure_boundary: "禁止用未解释的新术语定义新概念"
   - id: P15_annotated_walkthrough
     category: explanatory

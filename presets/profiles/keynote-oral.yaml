@@ -20,6 +20,11 @@ max_rework_rounds: 2
 require_caliber_and_source: false
 require_status_badge_when_draft: true
 
+rule_pack:
+  style_ref: narrative-keynote
+  visual_style_ref: editorial
+  layout_mode: structured_when_template
+
 override_bounds:
   whitespace_min: [0.30, 0.50]
   whitespace_max: [0.35, 0.60]

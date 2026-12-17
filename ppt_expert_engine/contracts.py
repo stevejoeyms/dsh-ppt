@@ -43,6 +43,19 @@ def _verify_template_assets(alias: str, entry: dict[str, Any], tdir: Path) -> di
             actual = hashlib.sha256(fpath.read_bytes()).hexdigest()
             if actual != expected_hashes[key]:
                 raise EngineError("TEMPLATE_CORRUPT", f"Asset hash mismatch for '{alias}/{fpath.name}'.")
+
+    v2_file_map = {
+        "design_spec_sha256": tdir / "design_spec.md",
+        "spec_lock_sha256": tdir / "spec_lock.md",
+        "native_theme_sha256": tdir / "native_theme.json",
+    }
+    for key, fpath in v2_file_map.items():
+        if key in expected_hashes:
+            if not fpath.is_file():
+                raise EngineError("TEMPLATE_CORRUPT", f"Missing template asset '{fpath.name}' for '{alias}'.")
+            actual = hashlib.sha256(fpath.read_bytes()).hexdigest()
+            if actual != expected_hashes[key]:
+                raise EngineError("TEMPLATE_CORRUPT", f"Asset hash mismatch for '{alias}/{fpath.name}'.")
     return tokens
 
 
@@ -96,12 +109,55 @@ def freeze_contract(
     preset = load_preset(preset_id, override_path=override_path, allowed_roots=allowed)
     rules_bundle = load_review_rules()
 
-    active_theme_id = theme_id or tokens.get("default_theme", "corp-navy")
-    theme_res = load_and_validate_theme(active_theme_id, allowed_roots=allowed)
+    active_theme_id = theme_id or tokens.get("default_theme") or reg_entry.get("default_theme") or "corp-navy"
+    if active_theme_id == "template-native":
+        theme_res = load_and_validate_theme(tdir / "native_theme.json", allowed_roots=[*allowed, tdir])
+    else:
+        theme_res = load_and_validate_theme(active_theme_id, allowed_roots=allowed)
     theme = theme_res["theme"]
     theme_sha = theme_res["theme_sha256"]
     tokens_hash = tokens["tokens_hash"]
     effective_theme_hash = canonical_sha256({"tokens_hash": tokens_hash, "theme_sha256": theme_sha})
+
+    asset_hashes = reg_entry.get("asset_hashes") or tokens.get("asset_hashes") or {}
+    design_spec_sha256 = asset_hashes.get("design_spec_sha256")
+    spec_lock_sha256 = asset_hashes.get("spec_lock_sha256")
+    rule_pack = preset.get("rule_pack") or {}
+
+    brand_projection = {
+        "priority_order": [
+            "tier1_l1_locks",
+            "tier2_template_shell_and_theme",
+            "tier3_preset_rule_pack",
+        ],
+        "l1_enforced": True,
+        "template_shell": {
+            "template_alias": template_alias,
+            "clean_template": f"templates/{template_alias}/clean_template.pptx",
+            "layout_catalog": f"templates/{template_alias}/layout_catalog.yaml",
+            "design_spec_sha256": design_spec_sha256,
+            "spec_lock_sha256": spec_lock_sha256,
+            "color_source": "template-native" if active_theme_id == "template-native" else "explicit_theme",
+            "theme_override_applied": active_theme_id != "template-native",
+        },
+        "brand": {
+            "primary_color": theme["color_slots"]["accent"],
+            "bg_color": theme["color_slots"]["bg"],
+            "surface_color": theme["color_slots"]["surface"],
+            "text_primary": theme["color_slots"]["text_primary"],
+            "text_muted": theme["color_slots"]["text_muted"],
+            "ibcs_pos": theme["color_slots"]["ibcs_pos"],
+            "ibcs_neg": theme["color_slots"]["ibcs_neg"],
+            "ibcs_neutral": theme["color_slots"]["ibcs_neutral"],
+            "series": theme["color_slots"]["series"],
+            "font_family": tokens["typography"]["svg_font_family"],
+            "latin_font": tokens["typography"]["latin"],
+            "ea_win_font": tokens["typography"]["ea_win"],
+            "ea_mac_font": tokens["typography"]["ea_mac"],
+            "brand_compliance": theme["brand_compliance"],
+        },
+        "rule_pack": rule_pack,
+    }
 
     contract_body = {
         "schema_version": "1.0",
@@ -116,6 +172,7 @@ def freeze_contract(
         "applied_overrides": preset["applied_overrides"],
         "l1_locks": preset["l1_locks"],
         "profile": preset["profile"],
+        "rule_pack": rule_pack,
         "patterns": preset["patterns"],
         "charts": preset["charts"],
         "review_rules": rules_bundle["review_rules"],
@@ -128,6 +185,9 @@ def freeze_contract(
         "budget_ratio": theme["budget_ratio"],
         "dual_encoding": theme["dual_encoding"],
         "brand_compliance": theme["brand_compliance"],
+        "brand_projection": brand_projection,
+        "design_spec_sha256": design_spec_sha256,
+        "spec_lock_sha256": spec_lock_sha256,
         "anchors": {
             "anchor_a_svg": f"templates/{template_alias}/anchors/anchor_a.svg",
             "anchor_b_svg": f"templates/{template_alias}/anchors/anchor_b.svg",
