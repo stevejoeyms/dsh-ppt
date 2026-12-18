@@ -2,3 +2,6 @@
     - id: ppt-expert
       name: "@local/ppt-expert"
       config: {}
+      # Optional runtime overrides:
+      #   dataRoot: "/path/to/writable/ppt-expert-data"
+      #   stagingRoot: "/path/to/same-volume-staging"

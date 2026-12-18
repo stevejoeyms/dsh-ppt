@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import * as plugin from "../plugins/ppt-expert/index.js";
+import * as runtime from "../plugins/ppt-expert/runtime.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -406,5 +407,62 @@ test("10. AC-31: V4 asset containment (get-asset) & passthrough wrappers (recall
     assert.equal(calibratePresetsFail.error_code, "INVALID_PATH");
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});
+
+test("11. AC-33: V5 runtime.js ._pth detection (PYTHON_EMBEDDED_PTH), explicit pythonBin no-fallback, and new ALLOWED_COMMANDS", async () => {
+  for (const cmd of ["preflight", "confirm-template", "save-fact-base", "confirm-fact-base"]) {
+    assert.ok(plugin.ALLOWED_COMMANDS.includes(cmd), `Expected ${cmd} in ALLOWED_COMMANDS`);
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ppt-expert-pth-"));
+  try {
+    const fakePy = path.join(tmpDir, process.platform === "win32" ? "python.cmd" : "python3");
+    if (process.platform === "win32") {
+      fs.writeFileSync(fakePy, "@echo off\r\necho No module named defusedxml 1>&2\r\nexit /b 1\r\n", "utf8");
+    } else {
+      fs.writeFileSync(fakePy, "#!/bin/sh\necho 'No module named defusedxml' >&2\nexit 1\n", "utf8");
+      fs.chmodSync(fakePy, 0o755);
+    }
+    const pthFile = path.join(tmpDir, "python312._pth");
+    fs.writeFileSync(pthFile, "python312.zip\n.\n", "utf8");
+
+    const resolution = await runtime.resolveWorkingPython({ pythonBin: fakePy });
+    assert.equal(resolution.ok, false);
+    assert.equal(resolution.explicitPythonBin, fakePy);
+    assert.equal(resolution.diagnostics.length, 1);
+    assert.equal(resolution.diagnostics[0].error_code, "PYTHON_EMBEDDED_PTH");
+    assert.ok(Array.isArray(resolution.diagnostics[0].pth_files) && resolution.diagnostics[0].pth_files.length >= 1);
+
+    const formatted = runtime.formatHostExecFailure(resolution);
+    assert.equal(formatted.ok, false);
+    assert.equal(formatted.error_code, "HOST_EXEC_FAILED");
+    assert.equal(formatted.diagnosis, "PYTHON_EMBEDDED_PTH");
+    assert.equal(formatted.candidates_tried.length, 1);
+
+    const missingPy = path.join(tmpDir, "nonexistent-python");
+    const noFallbackRes = await plugin.runEngineCli({
+      pythonBin: missingPy,
+      workspaceRoot: tmpDir,
+      command: "preflight",
+      args: [],
+    });
+    assert.equal(noFallbackRes.ok, false);
+    assert.equal(noFallbackRes.error_code, "HOST_EXEC_FAILED");
+    assert.equal(noFallbackRes.candidates_tried.length, 1);
+    assert.equal(noFallbackRes.candidates_tried[0].pythonBin, missingPy);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("12. AC-38: V5 no retokenize in ALLOWED_COMMANDS or SKILL.md", () => {
+  assert.ok(!plugin.ALLOWED_COMMANDS.includes("retokenize"), "retokenize must not be in ALLOWED_COMMANDS");
+  for (const rel of [
+    path.join(".dsh", "skills", "ppt-expert", "SKILL.md"),
+    path.join("plugins", "ppt-expert", "skills", "ppt-expert", "SKILL.md"),
+  ]) {
+    const content = fs.readFileSync(path.join(repoRoot, rel), "utf8");
+    assert.ok(!/\bretokenize\b/i.test(content), `Found forbidden 'retokenize' in ${rel}`);
   }
 });

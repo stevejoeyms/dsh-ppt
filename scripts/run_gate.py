@@ -13,7 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-REQUIRED_SCENARIOS = [f"AC-{i:02d}" for i in range(1, 33)]
+REQUIRED_SCENARIOS = [f"AC-{i:02d}" for i in range(1, 52)]
 REQUIRED_GATE_STEPS = (
     "vendor_attribution_guard",
     "offline_deps_audit",
@@ -55,6 +55,25 @@ SCENARIO_EVIDENCE_MAP = {
     "AC-30": "tests/test_qa_patch_e2e.py::TestQaPatchE2E::test_21_v4_phase2_structured_build_and_flat_fallback",
     "AC-31": "tests/test_plugin_contract.mjs::10. AC-31: V4 asset containment (get-asset) & passthrough wrappers (recall-viz, preset-shape, measure-text)",
     "AC-32": "tests/test_qa_patch_e2e.py::TestQaPatchE2E::test_13_archive_check_payload_ascii_skill_parity_and_step_rejections",
+    "AC-33": "tests/test_v5_runtime_and_distill.py::TestV5RuntimeAndDistill::test_ac33_runtime_paths_and_preflight",
+    "AC-34": "tests/test_v5_runtime_and_distill.py::TestV5RuntimeAndDistill::test_ac34_source_budget_geometry_families_and_style",
+    "AC-35": "tests/test_v5_runtime_and_distill.py::TestV5RuntimeAndDistill::test_ac35_template_confirmation_force_rollback_and_legacy_v4",
+    "AC-36": "tests/test_v5_facts_and_rework_evidence.py::TestV5GateScenarios::test_ac36_fact_base_gate_and_v4_compat",
+    "AC-37": "tests/test_v5_facts_and_rework_evidence.py::TestV5GateScenarios::test_ac37_noop_patch_and_render_diff_evidence",
+    "AC-38": "tests/test_v5_facts_and_rework_evidence.py::TestV5GateScenarios::test_ac38_no_retokenize_and_single_ssot",
+    "AC-39": "tests/test_v5_runtime_and_distill.py::TestV5RuntimeAndDistill::test_ac39_clean_template_slide_count_and_split_metrics",
+    "AC-40": "tests/test_v5_runtime_and_distill.py::TestV5RuntimeAndDistill::test_ac40_layered_template_roots_and_get_asset",
+    "AC-41": "tests/test_v5_facts_and_rework_evidence.py::TestV5GateScenarios::test_v5_qualitative_threshold_c14n_and_ac41",
+    "AC-42": "tests/test_v5_facts_and_rework_evidence.py::TestV5GateScenarios::test_ac36_fact_base_gate_and_v4_compat",
+    "AC-43": "tests/test_v5_runtime_and_distill.py::TestV5RuntimeAndDistill::test_ac43_no_plaintext_review_token_in_distill_json",
+    "AC-44": "tests/test_v6_m1_distill.py::TestMatrix1DualEntryAndZeroSideEffects::test_entry_budget_exact_boundaries",
+    "AC-45": "tests/test_v6_m1_distill.py::TestMatrix4FullCoveragePrivacyAnd40PlusPreview::test_116_page_case_deck_e2e_privacy_and_coverage",
+    "AC-46": "tests/test_v6_m2_governance.py::TestV6M2Governance::test_ac46_s3_before_s4_zero_slide_shells_and_canary_sweep",
+    "AC-47": "tests/test_v6_m2_governance.py::TestV6M2Governance::test_ac47_s6_gates_isolation_concurrency_rollback_reruns_and_cli_no_token",
+    "AC-48": "tests/test_v6_m2_governance.py::TestV6M2Governance::test_ac48_wcag_bt709_trials_and_theme_t1_t3_derivation",
+    "AC-49": "tests/test_v6_m2_e2e_binding.py::TestV6M2E2EBinding::test_ac49_4_layer_negatives_and_full_positive_e2e",
+    "AC-50": "tests/test_v6_m3_assist.py::TestV6M3Assist::test_ac50_assist_boundaries_fallback_sanitization_and_cache_isolation",
+    "AC-51": "tests/test_v6_m3_assist.py::TestV6M3Assist::test_ac51_full_regression_legacy_allowlist_and_vendor_untouched",
 }
 
 
@@ -170,7 +189,7 @@ def _run_offline_deps_audit(root: Path | None = None) -> tuple[dict, str]:
             for p in sorted(sdir.rglob("*")):
                 if p.is_file() and p.name != ".DS_Store" and "__pycache__" not in p.parts:
                     expected_payload.append((p, f"package/{p.relative_to(base_root).as_posix()}"))
-    for rel in ("index.js", "package.json", "cordis.patch.yml", "skills/ppt-expert/SKILL.md"):
+    for rel in ("index.js", "runtime.js", "package.json", "cordis.patch.yml", "skills/ppt-expert/SKILL.md"):
         p = base_root / "plugins" / "ppt-expert" / rel
         if p.is_file():
             expected_payload.append((p, f"package/{rel}"))

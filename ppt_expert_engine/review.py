@@ -10,7 +10,12 @@ from typing import Any
 
 from .errors import EngineError
 from .preset_loader import load_review_rules
+from .render_preview import diff_render_pages
+from .rework_evidence import normalize_patched_slide_ids as _normalize_patched_slide_ids
+from .rework_evidence import verify_review_rework_evidence
 from .security import atomic_write_json, canonical_sha256, resolve_writable_workspace_path
+from .template_assets import load_bundle_snapshot, verify_bundle
+from .template_registry import resolve_template_dir
 
 _ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{1,64}$")
 _SHA256_HEX_RE = re.compile(r"\b[0-9a-fA-F]{64}\b")
@@ -365,9 +370,113 @@ def save_review_report(
                 page_png_map[str(p["page_id"])] = str(p["png_sha256"]).lower()
         valid_page_ids.update(page_png_map.keys())
         plan_path = rdir / "storyline_plan.json"
+        plan_doc: dict[str, Any] = {}
         if plan_path.is_file():
             plan_doc = _load_json_strict(plan_path, "storyline_plan.json")
             valid_page_ids.update(str(s["slide_id"]) for s in plan_doc.get("slides", []) if s.get("slide_id"))
+
+        # V6 Layer 4 hard binding: asset lock integrity + per-page PNG evidence + design_language_card compliance
+        contract_path = rdir / "design_contract.json"
+        contract_doc = _load_json_strict(contract_path, "design_contract.json") if contract_path.is_file() else {}
+        frozen_plan_path = rdir / "frozen_plan.json"
+        frozen_plan_doc = _load_json_strict(frozen_plan_path, "frozen_plan.json") if frozen_plan_path.is_file() else {}
+        snap = load_bundle_snapshot(rdir)
+        is_v6_run = (
+            contract_doc.get("template_version") == "v6"
+            or snap is not None
+            or bool(contract_doc.get("template_assets_manifest"))
+            or bool(contract_doc.get("s3_sha256"))
+            or bool(contract_doc.get("design_language_card_sha256"))
+            or bool(state.get("template_assets_manifest"))
+            or bool(state.get("template_assets_bundle_sha256"))
+            or bool(state.get("s3_sha256"))
+            or bool(state.get("design_language_card_sha256"))
+            or bool(plan_doc.get("s3_sha256"))
+            or bool(plan_doc.get("design_language_card_sha256"))
+            or bool(frozen_plan_doc.get("template_assets_manifest"))
+            or bool(frozen_plan_doc.get("s3_sha256"))
+            or bool(frozen_plan_doc.get("design_language_card_sha256"))
+        )
+        if is_v6_run:
+            if snap is None:
+                raise EngineError(
+                    "TEMPLATE_ASSET_DRIFT",
+                    "Missing template_assets_manifest.json snapshot for V6 strict review.",
+                )
+            tdir = resolve_template_dir(str(contract_doc.get("template_alias") or state.get("template_alias", "")))
+            verify_bundle(tdir, snap)
+            if state.get("template_assets_bundle_sha256") and state["template_assets_bundle_sha256"] != snap.get("bundle_sha256"):
+                raise EngineError(
+                    "TEMPLATE_ASSET_DRIFT",
+                    "Run state template_assets_bundle_sha256 does not match frozen asset snapshot.",
+                )
+
+            planned_ids = [str(s["slide_id"]) for s in plan_doc.get("slides", []) if isinstance(s, dict) and s.get("slide_id")]
+            missing_pngs = [pid for pid in planned_ids if pid not in page_png_map]
+            if missing_pngs:
+                raise EngineError(
+                    "INVALID_REVIEW_REPORT",
+                    f"V6 strict review requires per-page PNG evidence for all planned slides; missing {missing_pngs}.",
+                )
+            for p in render_rep.get("pages", []):
+                if isinstance(p, dict) and p.get("png_path"):
+                    if not Path(str(p["png_path"])).is_file():
+                        raise EngineError(
+                            "INVALID_REVIEW_REPORT",
+                            f"Rendered PNG evidence file missing on disk: {p['png_path']}",
+                        )
+            raw_png_hashes = report_payload.get("page_png_hashes")
+            if not isinstance(raw_png_hashes, dict) or not raw_png_hashes:
+                raise EngineError(
+                    "INVALID_REVIEW_REPORT",
+                    "V6 strict review requires non-empty page_png_hashes matching rendered PNGs.",
+                )
+            submitted_hashes = {str(k): str(v).lower() for k, v in raw_png_hashes.items()}
+            if submitted_hashes != page_png_map:
+                raise EngineError(
+                    "INVALID_REVIEW_REPORT",
+                    "review_report page_png_hashes are stale or mismatch current render_report.json.",
+                )
+
+            dlc = contract_doc.get("design_language_card") or {}
+            expected_dlc_sha = str(contract_doc.get("design_language_card_sha256") or "") or canonical_sha256(dlc)
+            submitted_dlc_sha = report_payload.get("design_language_card_sha256")
+            if not isinstance(submitted_dlc_sha, str) or not submitted_dlc_sha.strip() or submitted_dlc_sha != expected_dlc_sha:
+                raise EngineError(
+                    "INVALID_REVIEW_REPORT",
+                    "V6 strict review requires matching design_language_card_sha256.",
+                )
+            expected_s3_sha = str(contract_doc.get("s3_sha256") or "")
+            submitted_s3_sha = report_payload.get("s3_sha256")
+            if not isinstance(submitted_s3_sha, str) or not submitted_s3_sha.strip() or submitted_s3_sha != expected_s3_sha:
+                raise EngineError(
+                    "INVALID_REVIEW_REPORT",
+                    "V6 strict review requires matching s3_sha256.",
+                )
+            dlc_comp = report_payload.get("design_language_compliance")
+            if dlc_comp is None:
+                raise EngineError(
+                    "INVALID_REVIEW_REPORT",
+                    "V6 strict review requires design_language_compliance.",
+                )
+            is_compliant = (
+                dlc_comp is True
+                or (
+                    isinstance(dlc_comp, dict)
+                    and dlc_comp.get("compliant") is True
+                    and str(dlc_comp.get("status", "PASS")).upper() == "PASS"
+                )
+            )
+            if not is_compliant:
+                raise EngineError(
+                    "INVALID_REVIEW_REPORT",
+                    "V6 strict review requires design_language_compliance with compliant=True.",
+                )
+            if report_payload.get("overall_verdict") == "PASS" and manifest.get("shell_bound") is False:
+                raise EngineError(
+                    "INVALID_REVIEW_REPORT",
+                    "overall_verdict='PASS' rejected: V6 build_manifest is not shell_bound.",
+                )
 
     overall_verdict = report_payload.get("overall_verdict")
     fatal_gates_map = _normalize_check_map(
@@ -473,6 +582,22 @@ def save_review_report(
                         f"Finding #{idx} evidence must cite current render PNG sha256 for page '{pid}'.",
                     )
 
+        ev_png_sha = str(item.get("evidence_png_sha256") or "").strip().lower()
+        if not ev_png_sha and strict_mode and history:
+            for prev_rnd in history:
+                for pf in prev_rnd.get("findings", []):
+                    if not isinstance(pf, dict):
+                        continue
+                    if (pf.get("finding_id") == fid or (fp and pf.get("finding_fingerprint") == fp)) and pf.get("page_id") == pid:
+                        cand = str(pf.get("evidence_png_sha256") or "").strip().lower()
+                        if not cand and isinstance(prev_rnd.get("page_png_hashes"), dict):
+                            cand = str(prev_rnd["page_png_hashes"].get(pid) or "").strip().lower()
+                        if cand:
+                            ev_png_sha = cand
+                            break
+                if ev_png_sha:
+                    break
+
         norm_item = {
             **item,
             "finding_id": fid,
@@ -482,6 +607,7 @@ def save_review_report(
             "severity": severity,
             "decision": decision,
             "status": status,
+            **({"evidence_png_sha256": ev_png_sha} if ev_png_sha else {}),
         }
         norm_findings.append(norm_item)
         submitted_keys.add(fid)
@@ -550,6 +676,15 @@ def save_review_report(
                 oscillation_detected = True
                 if nf.get("status") in {"open", "accepted"}:
                     nf["status"] = "regressed"
+
+    if strict_mode:
+        verify_review_rework_evidence(
+            rdir,
+            render_rep,
+            norm_findings,
+            overall_verdict=overall_verdict,
+            diff_fn=diff_render_pages,
+        )
 
     if strict_mode and overall_verdict == "PASS":
         blocking = [

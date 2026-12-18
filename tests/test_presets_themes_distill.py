@@ -34,6 +34,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from ppt_expert_engine.contracts import freeze_contract, list_assets
 from ppt_expert_engine.distill import distill_template, registry_path, resolve_template_dir
+from ppt_expert_engine.template_registry import confirm_template
 from ppt_expert_engine.errors import EngineError
 from ppt_expert_engine.preset_loader import load_preset
 from ppt_expert_engine.security import (
@@ -140,7 +141,8 @@ class TestPresetsThemesDistill(unittest.TestCase):
 
     def _isolated_templates_dir(self, *, seed_corp_default: bool = True) -> Path:
         self._isolated_counter += 1
-        tdir = self.ws / f"isolated_templates_{self._isolated_counter}"
+        data_root = self.ws / f"isolated_data_{self._isolated_counter}"
+        tdir = data_root / "templates"
         tdir.mkdir(parents=True, exist_ok=True)
         if seed_corp_default:
             src_corp = PROJECT_ROOT / "templates" / "corp-default"
@@ -149,10 +151,19 @@ class TestPresetsThemesDistill(unittest.TestCase):
             src_reg = PROJECT_ROOT / "templates" / "template_registry.yaml"
             if src_reg.is_file():
                 shutil.copy2(src_reg, tdir / "template_registry.yaml")
-        patcher = mock.patch("ppt_expert_engine.distill._templates_dir", return_value=tdir)
+        patcher = mock.patch.dict(os.environ, {"PPT_EXPERT_DATA_ROOT": str(data_root)})
         patcher.start()
         self.addCleanup(patcher.stop)
         return tdir
+
+    @staticmethod
+    def _ack_codes_from_report(templates_dir: Path, alias: str) -> list[str]:
+        report = json.loads((templates_dir / alias / "distill_report.json").read_text(encoding="utf-8"))
+        return [
+            str(w["code"]).strip()
+            for w in (report.get("warnings") or [])
+            if isinstance(w, dict) and str(w.get("code") or "").strip()
+        ]
 
     # ------------------------------------------------------------------
     # 1. L1 override & unknown/out-of-bounds override rejection + partial L2 hash split
@@ -560,12 +571,21 @@ class TestPresetsThemesDistill(unittest.TestCase):
 
         # 9b. Swapped title/body placeholder layouts remain distinct in layout_catalog.yaml
         pptx_swapped = _build_fixture_pptx(self.ws / "swapped_ph.pptx", swapped_title_body=True)
-        res_sw = distill_template(pptx_swapped, alias="test-swapped", allowed_roots=[self.ws])
-        self.assertTrue(res_sw["ok"])
-        catalog = yaml.safe_load((templates_dir / "test-swapped" / "layout_catalog.yaml").read_text(encoding="utf-8"))
-        layout_ids = {item["layout_id"] for item in catalog["layouts"]}
-        self.assertIn("m0_l2", layout_ids)
-        self.assertIn("m0_l9", layout_ids)
+        with mock.patch.dict(
+            os.environ,
+            {"PPT_EXPERT_TEST_REVIEW_TOKEN": "testtok1", "PPT_EXPERT_SKIP_HEALTH_RENDER": "1"},
+        ):
+            res_sw = distill_template(pptx_swapped, alias="test-swapped", allowed_roots=[self.ws])
+            self.assertTrue(res_sw["ok"])
+            catalog = yaml.safe_load((templates_dir / "test-swapped" / "layout_catalog.yaml").read_text(encoding="utf-8"))
+            layout_ids = {item["layout_id"] for item in catalog["layouts"]}
+            self.assertIn("m0_l2", layout_ids)
+            self.assertIn("m0_l9", layout_ids)
+            confirm_template(
+                "test-swapped",
+                "testtok1",
+                ack_codes=self._ack_codes_from_report(templates_dir, "test-swapped"),
+            )
 
         # 9c. External .rels (TargetMode="External") rejected by validate_pptx_archive()
         ext_rels_pptx = self.ws / "ext_rels.pptx"
@@ -781,8 +801,17 @@ class TestPresetsThemesDistill(unittest.TestCase):
     def test_12_v2_distill_native_theme_and_brand_projection(self) -> None:
         templates_dir = self._isolated_templates_dir()
         src_pptx = _build_fixture_pptx(self.ws / "v2_native.pptx")
-        res = distill_template(src_pptx, alias="v2-native", allowed_roots=[self.ws])
-        self.assertTrue(res["ok"])
+        with mock.patch.dict(
+            os.environ,
+            {"PPT_EXPERT_TEST_REVIEW_TOKEN": "testtok1", "PPT_EXPERT_SKIP_HEALTH_RENDER": "1"},
+        ):
+            res = distill_template(src_pptx, alias="v2-native", allowed_roots=[self.ws])
+            self.assertTrue(res["ok"])
+            confirm_template(
+                "v2-native",
+                "testtok1",
+                ack_codes=self._ack_codes_from_report(templates_dir, "v2-native"),
+            )
 
         tdir = templates_dir / "v2-native"
         self.assertTrue((tdir / "design_spec.md").is_file())
@@ -890,8 +919,17 @@ class TestPresetsThemesDistill(unittest.TestCase):
                     data = text.encode("utf-8")
                 zout.writestr(item, data)
 
-        distill_res = distill_template(low_contrast_pptx, alias="low-contrast-tpl", allowed_roots=[self.ws])
-        self.assertTrue(distill_res["ok"])
+        with mock.patch.dict(
+            os.environ,
+            {"PPT_EXPERT_TEST_REVIEW_TOKEN": "testtok1", "PPT_EXPERT_SKIP_HEALTH_RENDER": "1"},
+        ):
+            distill_res = distill_template(low_contrast_pptx, alias="low-contrast-tpl", allowed_roots=[self.ws])
+            self.assertTrue(distill_res["ok"])
+            confirm_template(
+                "low-contrast-tpl",
+                "testtok1",
+                ack_codes=self._ack_codes_from_report(templates_dir, "low-contrast-tpl"),
+            )
 
         with self.assertRaises(EngineError) as ctx:
             freeze_contract(
@@ -918,8 +956,17 @@ class TestPresetsThemesDistill(unittest.TestCase):
         budget_pptx = self.ws / "budget_violating.pptx"
         budget_prs.save(str(budget_pptx))
 
-        distill_budget = distill_template(budget_pptx, alias="budget-violate-tpl", allowed_roots=[self.ws])
-        self.assertTrue(distill_budget["ok"])
+        with mock.patch.dict(
+            os.environ,
+            {"PPT_EXPERT_TEST_REVIEW_TOKEN": "testtok1", "PPT_EXPERT_SKIP_HEALTH_RENDER": "1"},
+        ):
+            distill_budget = distill_template(budget_pptx, alias="budget-violate-tpl", allowed_roots=[self.ws])
+            self.assertTrue(distill_budget["ok"])
+            confirm_template(
+                "budget-violate-tpl",
+                "testtok1",
+                ack_codes=self._ack_codes_from_report(templates_dir, "budget-violate-tpl"),
+            )
         native_theme_doc = json.loads((templates_dir / "budget-violate-tpl" / "native_theme.json").read_text(encoding="utf-8"))
         self.assertGreater(native_theme_doc["budget_ratio"]["accent"], 10)
         self.assertLess(native_theme_doc["budget_ratio"]["bg_neutral"], 75)

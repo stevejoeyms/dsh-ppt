@@ -20,6 +20,7 @@ from .compiler import (
 from .errors import EngineError
 from .preset_loader import load_review_rules
 from .qa_lint import lint_post_pptx, lint_pre_svgs, run_qa_gate
+from .rework_evidence import check_no_op_svg_patches
 from .security import (
     atomic_write_bytes,
     atomic_write_json,
@@ -472,6 +473,7 @@ def apply_review_patch(
             declared_ids = [s["slide_id"] for s in plan_doc.get("slides", [])]
             target_ids: set[str] = set()
             patch_contents: dict[str, str] = {}
+            noop_check_items: list[tuple[str, Path, bytes]] = []
             for idx, item in enumerate(target_patches):
                 if not isinstance(item, dict) or not item.get("slide_id") or not item.get("svg_path"):
                     raise EngineError("INVALID_PATCH_REQUEST", f"Patch #{idx} requires 'slide_id' and 'svg_path'.")
@@ -479,10 +481,14 @@ def apply_review_patch(
                 if sid not in declared_ids:
                     raise EngineError("UNKNOWN_SLIDE_ID", f"Slide '{sid}' is not in confirmed plan.")
                 svg_src = resolve_contained_path(item["svg_path"], allowed)
-                svg_txt = svg_src.read_text(encoding="utf-8")
+                svg_bytes = svg_src.read_bytes()
+                svg_txt = svg_bytes.decode("utf-8")
                 parse_xml_safe(svg_txt)
+                noop_check_items.append((sid, rdir / "pages" / sid / "slide.svg", svg_bytes))
                 target_ids.add(sid)
                 patch_contents[sid] = svg_txt
+
+            check_no_op_svg_patches(noop_check_items)
 
             non_target_hashes = {
                 sid: _sha256_file(rdir / "pages" / sid / "slide.svg")
@@ -673,7 +679,6 @@ def apply_review_patch(
 
             next_round = current_round + 1
             patch_id = f"p{next_round:03d}_rev{int(state.get('revision', 1)) + 1:03d}_{uuid.uuid4().hex[:6]}"
-            snap_info = _capture_patch_snapshot(rdir, state, patch_id, run_id, [])
             rt_ws = rdir / ".review" / f"roundtrip_{next_round}"
             if rt_ws.exists():
                 shutil.rmtree(rt_ws)
@@ -687,6 +692,7 @@ def apply_review_patch(
             rpr_backup = rpr_path.read_text(encoding="utf-8") if rpr_path.exists() else None
             out_pptx = rdir / "exports" / f"{run_id}_patched_r{next_round}.pptx"
             out_pptx_backup = out_pptx.read_bytes() if out_pptx.is_file() else None
+            snap_info: dict[str, Any] | None = None
 
             try:
                 unpack_proc = run_ppt_master_script(
@@ -719,6 +725,7 @@ def apply_review_patch(
 
                 target_files: set[str] = set()
                 patch_contents_rt: dict[Path, str] = {}
+                rt_noop_items: list[tuple[str, Path, bytes]] = []
                 for idx, item in enumerate(target_patches):
                     if not isinstance(item, dict) or "slide_number" not in item or not item.get("svg_path"):
                         raise EngineError(
@@ -736,10 +743,15 @@ def apply_review_patch(
                     if not target_path.exists():
                         raise EngineError("UNKNOWN_SLIDE_ID", f"Slide {fname} not found in roundtrip workspace.")
                     svg_src = resolve_contained_path(item["svg_path"], allowed)
-                    svg_txt = svg_src.read_text(encoding="utf-8")
+                    svg_bytes = svg_src.read_bytes()
+                    svg_txt = svg_bytes.decode("utf-8")
                     parse_xml_safe(svg_txt)
+                    rt_noop_items.append((fname, target_path, svg_bytes))
                     target_files.add(fname)
                     patch_contents_rt[target_path] = svg_txt
+
+                check_no_op_svg_patches(rt_noop_items)
+                snap_info = _capture_patch_snapshot(rdir, state, patch_id, run_id, [])
 
                 non_target_rt = {p.name: _sha256_file(p) for p in all_slide_svgs if p.name not in target_files}
 
@@ -888,21 +900,23 @@ def apply_review_patch(
                 return result
             except Exception:
                 try:
-                    _restore_metadata_backups(
-                        rdir,
-                        state_backup,
-                        bm_path,
-                        bm_backup,
-                        qa_path,
-                        qa_backup,
-                        rpr_path,
-                        rpr_backup,
-                        export_path=out_pptx,
-                        export_backup=out_pptx_backup,
-                    )
+                    if snap_info is not None:
+                        _restore_metadata_backups(
+                            rdir,
+                            state_backup,
+                            bm_path,
+                            bm_backup,
+                            qa_path,
+                            qa_backup,
+                            rpr_path,
+                            rpr_backup,
+                            export_path=out_pptx,
+                            export_backup=out_pptx_backup,
+                        )
                 finally:
                     shutil.rmtree(rt_ws, ignore_errors=True)
-                    shutil.rmtree(snap_info["patch_dir"], ignore_errors=True)
+                    if snap_info is not None:
+                        shutil.rmtree(snap_info["patch_dir"], ignore_errors=True)
                 raise
 
         else:

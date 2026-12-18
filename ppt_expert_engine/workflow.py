@@ -24,8 +24,22 @@ try:
 except ImportError:  # pragma: no cover - POSIX
     msvcrt = None  # type: ignore[assignment]
 
-from .contracts import freeze_contract
+from .contracts import compose_contract
+from .distill_tracks import assert_editable_variant
 from .errors import EngineError
+from .facts import get_fact_base_status, verify_plan_facts
+from .run_state import (
+    _ID_RE,
+    _validate_id,
+    invalidate_build_state,
+    invalidate_downstream_artifacts,
+    load_run_state,
+    run_dir_for,
+    run_lock,
+    save_run_state,
+)
+from .template_assets import load_bundle_snapshot, snapshot_bundle, verify_bundle
+from .template_registry import resolve_template_dir
 from .vendor import run_ppt_master_script
 from .security import (
     atomic_write_json,
@@ -38,72 +52,9 @@ from .security import (
     resolve_writable_workspace_path,
 )
 
-_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{1,64}$")
-
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def _validate_id(val: str, label: str) -> str:
-    if not val or not isinstance(val, str) or not _ID_RE.match(val):
-        raise EngineError("INVALID_PATH", f"Invalid {label}: {val!r}")
-    return val
-
-
-def run_dir_for(workspace_root: str | Path, run_id: str, *, create: bool = True) -> Path:
-    _validate_id(run_id, "run_id")
-    ws = resolve_writable_workspace_path(workspace_root, Path(workspace_root).resolve())
-    dot_dir = ws / ".ppt-expert"
-    if dot_dir.exists() or dot_dir.is_symlink():
-        resolve_writable_workspace_path(dot_dir, ws)
-    runs_root = dot_dir / "runs"
-    if runs_root.exists() or runs_root.is_symlink():
-        resolve_writable_workspace_path(runs_root, ws)
-    target = resolve_writable_workspace_path(runs_root / run_id, ws)
-    if create:
-        runs_root.mkdir(parents=True, exist_ok=True)
-    return target
-
-
-_RUN_LOCK_STATE = threading.local()
-
-
-@contextlib.contextmanager
-def run_lock(rdir: Path) -> Iterator[None]:
-    """Serialize mutating operations on a single run directory (reentrant within thread)."""
-    rdir.mkdir(parents=True, exist_ok=True)
-    key = os.path.realpath(str(rdir))
-    depths: dict[str, int] = getattr(_RUN_LOCK_STATE, "depths", None)
-    if depths is None:
-        depths = {}
-        _RUN_LOCK_STATE.depths = depths
-    depth = depths.get(key, 0)
-    if depth > 0:
-        depths[key] = depth + 1
-        try:
-            yield
-        finally:
-            depths[key] = depth
-        return
-
-    lock_path = rdir / ".run.lock"
-    with open(lock_path, "a+", encoding="utf-8") as fh:
-        if fcntl is not None:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        elif msvcrt is not None:  # pragma: no cover - Windows interprocess lock
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
-        depths[key] = 1
-        try:
-            yield
-        finally:
-            depths.pop(key, None)
-            if fcntl is not None:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-            elif msvcrt is not None:  # pragma: no cover - Windows interprocess lock
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 # file_sha256 is defined in security.py and re-exported here for backwards compatibility.
@@ -227,33 +178,43 @@ def validate_storyline_plan(plan_data: Any) -> list[dict[str, Any]]:
             for ridx, ref in enumerate(ev_refs):
                 if not isinstance(ref, dict):
                     raise EngineError("INVALID_PLAN", f"Slide '{sid}' evidence_refs[{ridx}] must be an object.")
-                for req_f in ("fact_id", "source_ref", "period", "unit"):
+                for req_f in ("fact_id", "source_ref", "period"):
                     if not isinstance(ref.get(req_f), str) or not ref[req_f].strip():
                         raise EngineError(
                             "INVALID_PLAN",
                             f"Slide '{sid}' evidence_refs[{ridx}] missing required '{req_f}'.",
                         )
-                val = ref.get("value")
-                if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(float(val)):
-                    raise EngineError(
-                        "INVALID_PLAN",
-                        f"Slide '{sid}' evidence_refs[{ridx}] value must be a finite number.",
-                    )
                 fid = ref["fact_id"].strip()
-                fval = float(val)
-                funit = ref["unit"].strip()
-                fperiod = ref["period"].strip()
+                ref_kind = str(
+                    ref.get("kind")
+                    or ("qualitative" if ref.get("wording") is not None and ref.get("value") is None else "quantitative")
+                ).strip()
                 ref_fact_ids.add(fid)
-                if fid in seen_facts:
-                    prev_val, prev_unit, prev_period = seen_facts[fid]
-                    if abs(prev_val - fval) > 1e-6 or prev_unit != funit:
+                if ref_kind != "qualitative":
+                    if not isinstance(ref.get("unit"), str) or not ref["unit"].strip():
                         raise EngineError(
                             "INVALID_PLAN",
-                            f"Cross-slide fact_id '{fid}' conflict on slide '{sid}': "
-                            f"({fval} {funit}) != ({prev_val} {prev_unit}).",
+                            f"Slide '{sid}' evidence_refs[{ridx}] missing required 'unit'.",
                         )
-                else:
-                    seen_facts[fid] = (fval, funit, fperiod)
+                    val = ref.get("value")
+                    if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(float(val)):
+                        raise EngineError(
+                            "INVALID_PLAN",
+                            f"Slide '{sid}' evidence_refs[{ridx}] value must be a finite number.",
+                        )
+                    fval = float(val)
+                    funit = ref["unit"].strip()
+                    fperiod = ref["period"].strip()
+                    if fid in seen_facts:
+                        prev_val, prev_unit, prev_period = seen_facts[fid]
+                        if abs(prev_val - fval) > 1e-6 or prev_unit != funit:
+                            raise EngineError(
+                                "INVALID_PLAN",
+                                f"Cross-slide fact_id '{fid}' conflict on slide '{sid}': "
+                                f"({fval} {funit}) != ({prev_val} {prev_unit}).",
+                            )
+                    else:
+                        seen_facts[fid] = (fval, funit, fperiod)
             declared_fids = sl.get("fact_ids")
             if declared_fids is not None:
                 if not isinstance(declared_fids, list) or any(
@@ -300,46 +261,6 @@ def validate_storyline_plan(plan_data: Any) -> list[dict[str, Any]]:
 
 
 validate_plan_schema = validate_storyline_plan
-
-
-def invalidate_downstream_artifacts(
-    rdir: Path,
-    state: dict[str, Any],
-    *,
-    from_stage: str = "source",
-) -> None:
-    """Invalidate downstream build/QA artifacts without mutating immutable .review archives."""
-    if from_stage not in {"source", "build", "qa"}:
-        raise EngineError("INVALID_ARGUMENTS", f"Invalid from_stage: {from_stage!r}")
-    if from_stage in {"source", "build"}:
-        state["qa_passed"] = False
-    if from_stage == "source":
-        state.pop("last_build_manifest_sha256", None)
-        bm_path = rdir / "build_manifest.json"
-        if bm_path.exists():
-            try:
-                bm = json.loads(bm_path.read_text(encoding="utf-8"))
-            except Exception:
-                bm = {}
-            bm["stale"] = True
-            bm["invalidated_at"] = _utc_now()
-            atomic_write_json(bm_path, bm)
-    if from_stage in {"source", "build"}:
-        qa_path = rdir / "qa_report.json"
-        if qa_path.exists():
-            try:
-                qa = json.loads(qa_path.read_text(encoding="utf-8"))
-            except Exception:
-                qa = {}
-            qa["ok"] = False
-            qa["stale"] = True
-            qa["status"] = "STALE"
-            atomic_write_json(qa_path, qa)
-
-
-def invalidate_build_state(rdir: Path, state: dict[str, Any]) -> None:
-    """Invalidate build manifest and prior QA certification whenever authoring inputs change."""
-    invalidate_downstream_artifacts(rdir, state, from_stage="source")
 
 
 def _load_review_dir_json(path: Path, code: str, label: str) -> dict[str, Any]:
@@ -396,6 +317,9 @@ def get_run_details(workspace_root: str | Path, run_id: str) -> dict[str, Any]:
     out["delivery_decision"] = gate["delivery_decision"]
     out["evidence_milestone"] = gate["evidence_milestone"]
     out["delivery_gate"] = gate
+    fb_status = get_fact_base_status(rdir)
+    if fb_status is not None:
+        out["fact_base_status"] = fb_status
     return out
 
 
@@ -435,18 +359,6 @@ def resolve_active_slides(rdir: Path, state: dict[str, Any], plan_doc: dict[str,
     return pairs
 
 
-def load_run_state(rdir: Path) -> dict[str, Any]:
-    state_path = rdir / "run_state.json"
-    if not state_path.exists():
-        raise EngineError("RUN_NOT_FOUND", f"Run state not found in {rdir}")
-    return json.loads(state_path.read_text(encoding="utf-8"))
-
-
-def save_run_state(rdir: Path, state: dict[str, Any]) -> None:
-    state["updated_at"] = _utc_now()
-    atomic_write_json(rdir / "run_state.json", state)
-
-
 def verify_contract_integrity(rdir: Path) -> dict[str, Any]:
     """Recompute design_contract.json canonical SHA-256 and assert no drift."""
     state = load_run_state(rdir)
@@ -468,6 +380,209 @@ def verify_contract_integrity(rdir: Path) -> dict[str, Any]:
             },
         )
     return contract
+
+
+def verify_v6_run_bundle(rdir: Path, contract: dict[str, Any]) -> Path | None:
+    """Verify V6 template asset bundle snapshot against template_dir; return tdir for V6 runs, else None."""
+    snap = load_bundle_snapshot(rdir)
+    is_v6 = contract.get("template_version") == "v6" or snap is not None
+    if not is_v6:
+        return None
+    tdir = resolve_template_dir(contract["template_alias"])
+    if snap is None:
+        raise EngineError(
+            "TEMPLATE_ASSET_DRIFT",
+            "Missing template_assets_manifest.json snapshot for V6 run.",
+            {"run_dir": str(rdir)},
+        )
+    expected_contract_manifest = contract.get("template_assets_manifest")
+    if isinstance(expected_contract_manifest, dict):
+        if expected_contract_manifest.get("bundle_sha256") != snap.get("bundle_sha256"):
+            raise EngineError(
+                "TEMPLATE_ASSET_DRIFT",
+                "Run template_assets_manifest.json snapshot does not match frozen contract.",
+                {
+                    "contract_bundle_sha256": expected_contract_manifest.get("bundle_sha256"),
+                    "snapshot_bundle_sha256": snap.get("bundle_sha256"),
+                },
+            )
+    verify_bundle(tdir, snap)
+    return tdir
+
+
+def _validate_and_enrich_v6_plan(
+    plan_data: dict[str, Any],
+    tdir: Path,
+    contract: dict[str, Any],
+) -> dict[str, Any]:
+    """Layer 2 hard binding: validate expression_id/variant_id, block semantic overrides, inject guide & card."""
+    s3_spec = json.loads((tdir / "s3_semantic_spec.json").read_text(encoding="utf-8"))
+    track_manifest = json.loads((tdir / "track_manifest.json").read_text(encoding="utf-8"))
+    s2_path = tdir / "s2_catalog.json"
+    s2_catalog = json.loads(s2_path.read_text(encoding="utf-8")) if s2_path.is_file() else {}
+
+    guide_map: dict[str, Any] = dict(s3_spec.get("layout_usage_guide") or contract.get("layout_usage_guide") or {})
+    design_card: dict[str, Any] = dict(s3_spec.get("design_language_card") or contract.get("design_language_card") or {})
+
+    valid_eids: set[str] = set(guide_map.keys())
+    for m in s2_catalog.get("expression_modes", []):
+        if isinstance(m, dict) and m.get("expression_id"):
+            valid_eids.add(str(m["expression_id"]))
+
+    variants_by_id: dict[str, str] = {}
+    for v in s2_catalog.get("selected_variants", []):
+        if isinstance(v, dict) and v.get("variant_id") and v.get("expression_id"):
+            variants_by_id[str(v["variant_id"])] = str(v["expression_id"])
+    for v in track_manifest.get("variants", []):
+        if isinstance(v, dict) and v.get("variant_id") and v.get("expression_id"):
+            variants_by_id[str(v["variant_id"])] = str(v["expression_id"])
+
+    if (
+        plan_data.get("override_semantic_constraints")
+        or plan_data.get("bypass_hard_taboos")
+        or plan_data.get("ignore_taboos")
+    ):
+        raise EngineError(
+            "SEMANTIC_BINDING_CONFLICT",
+            "Plan attempts to override locked semantic constraints or hard_taboos.",
+        )
+    if "design_language_card" in plan_data and plan_data["design_language_card"] != design_card:
+        raise EngineError(
+            "SEMANTIC_BINDING_CONFLICT",
+            "Plan cannot override locked design_language_card.",
+        )
+
+    card_taboos = set(design_card.get("hard_taboos") or [])
+    typo_card = design_card.get("typography_hierarchy") or {}
+    color_card = design_card.get("color_discipline") or {}
+
+    enriched_slides: list[dict[str, Any]] = []
+    for sl in plan_data.get("slides", []):
+        sid = str(sl["slide_id"])
+        raw_eid = sl.get("expression_id")
+        raw_vid = sl.get("variant_id")
+        if not isinstance(raw_eid, str) or not raw_eid.strip() or not isinstance(raw_vid, str) or not raw_vid.strip():
+            raise EngineError(
+                "INVALID_EXPRESSION_BINDING",
+                f"Slide '{sid}' must specify non-empty expression_id and variant_id for V6 template.",
+                {"slide_id": sid},
+            )
+        eid = raw_eid.strip()
+        vid = raw_vid.strip()
+        if eid not in valid_eids:
+            raise EngineError(
+                "INVALID_EXPRESSION_BINDING",
+                f"Slide '{sid}' references unknown expression_id {eid!r}.",
+                {"slide_id": sid, "expression_id": eid},
+            )
+        if vid not in variants_by_id:
+            raise EngineError(
+                "INVALID_EXPRESSION_BINDING",
+                f"Slide '{sid}' references unknown variant_id {vid!r}.",
+                {"slide_id": sid, "expression_id": eid, "variant_id": vid},
+            )
+        if variants_by_id[vid] != eid:
+            raise EngineError(
+                "INVALID_EXPRESSION_BINDING",
+                f"Slide '{sid}' variant_id {vid!r} belongs to expression_id {variants_by_id[vid]!r}, not {eid!r}.",
+                {"slide_id": sid, "expression_id": eid, "variant_id": vid, "owner_expression_id": variants_by_id[vid]},
+            )
+
+        slide_guide = dict(guide_map.get(eid) or {})
+        slide_forbidden = set(slide_guide.get("forbidden_uses") or []) | card_taboos
+
+        if (
+            sl.get("override_semantic_constraints")
+            or sl.get("bypass_hard_taboos")
+            or sl.get("ignore_taboos")
+            or ("layout_usage_guide" in sl and sl["layout_usage_guide"] != slide_guide)
+        ):
+            raise EngineError(
+                "SEMANTIC_BINDING_CONFLICT",
+                f"Slide '{sid}' attempts to override locked semantic constraints or layout_usage_guide.",
+                {"slide_id": sid, "expression_id": eid},
+            )
+
+        vc_lower = str(sl.get("visual_carrier", "")).lower()
+        ct_lower = str(sl.get("chart_type", "")).lower()
+        if "no_3d_charts" in slide_forbidden and ("3d" in vc_lower or "3d" in ct_lower or sl.get("allow_3d_charts") is True):
+            raise EngineError(
+                "SEMANTIC_BINDING_CONFLICT",
+                f"Slide '{sid}' violates hard_taboo 'no_3d_charts'.",
+                {"slide_id": sid, "expression_id": eid},
+            )
+        if "no_unapproved_rgb" in slide_forbidden and sl.get("allow_unapproved_rgb") is True:
+            raise EngineError(
+                "SEMANTIC_BINDING_CONFLICT",
+                f"Slide '{sid}' violates hard_taboo 'no_unapproved_rgb'.",
+                {"slide_id": sid, "expression_id": eid},
+            )
+        if "no_raw_business_data" in slide_forbidden and sl.get("allow_raw_business_data") is True:
+            raise EngineError(
+                "SEMANTIC_BINDING_CONFLICT",
+                f"Slide '{sid}' violates hard_taboo 'no_raw_business_data'.",
+                {"slide_id": sid, "expression_id": eid},
+            )
+        req_taboos = set(str(x) for x in (sl.get("violate_taboos") or sl.get("forbidden_uses_requested") or []))
+        if req_taboos & slide_forbidden:
+            raise EngineError(
+                "SEMANTIC_BINDING_CONFLICT",
+                f"Slide '{sid}' violates locked taboos: {sorted(req_taboos & slide_forbidden)}.",
+                {"slide_id": sid, "expression_id": eid},
+            )
+        if (
+            isinstance(sl.get("max_bullets"), int)
+            and not isinstance(sl.get("max_bullets"), bool)
+            and slide_guide.get("max_bullets") is not None
+            and sl["max_bullets"] > int(slide_guide["max_bullets"])
+        ):
+            raise EngineError(
+                "SEMANTIC_BINDING_CONFLICT",
+                f"Slide '{sid}' max_bullets ({sl['max_bullets']}) exceeds guide limit ({slide_guide['max_bullets']}).",
+                {"slide_id": sid, "expression_id": eid},
+            )
+        if (
+            isinstance(sl.get("title_min_pt"), (int, float))
+            and not isinstance(sl.get("title_min_pt"), bool)
+            and typo_card.get("title_min_pt") is not None
+            and float(sl["title_min_pt"]) < float(typo_card["title_min_pt"])
+        ):
+            raise EngineError(
+                "SEMANTIC_BINDING_CONFLICT",
+                f"Slide '{sid}' title_min_pt ({sl['title_min_pt']}) violates design_language_card floor ({typo_card['title_min_pt']}).",
+                {"slide_id": sid, "expression_id": eid},
+            )
+        if (
+            isinstance(sl.get("body_min_pt"), (int, float))
+            and not isinstance(sl.get("body_min_pt"), bool)
+            and typo_card.get("body_min_pt") is not None
+            and float(sl["body_min_pt"]) < float(typo_card["body_min_pt"])
+        ):
+            raise EngineError(
+                "SEMANTIC_BINDING_CONFLICT",
+                f"Slide '{sid}' body_min_pt ({sl['body_min_pt']}) violates design_language_card floor ({typo_card['body_min_pt']}).",
+                {"slide_id": sid, "expression_id": eid},
+            )
+        if (
+            isinstance(sl.get("wcag_body_min_ratio"), (int, float))
+            and not isinstance(sl.get("wcag_body_min_ratio"), bool)
+            and color_card.get("wcag_body_min_ratio") is not None
+            and float(sl["wcag_body_min_ratio"]) < float(color_card["wcag_body_min_ratio"])
+        ):
+            raise EngineError(
+                "SEMANTIC_BINDING_CONFLICT",
+                f"Slide '{sid}' wcag_body_min_ratio violates design_language_card floor.",
+                {"slide_id": sid, "expression_id": eid},
+            )
+
+        enriched_slides.append({**sl, "layout_usage_guide": slide_guide})
+
+    return {
+        **plan_data,
+        "slides": enriched_slides,
+        "layout_usage_guide": guide_map,
+        "design_language_card": design_card,
+    }
 
 
 def _check_idempotency(
@@ -510,24 +625,45 @@ def init_run(
     theme_id: str | None = None,
     preset_id: str = "consulting-async",
     override_path: str | Path | None = None,
+    fact_gate: str = "required",
 ) -> dict[str, Any]:
-    rdir = run_dir_for(workspace_root, run_id)
+    if fact_gate not in {"required", "legacy_exempt"}:
+        raise EngineError("INVALID_ARGUMENTS", f"Invalid fact_gate: {fact_gate!r}")
+    rdir = run_dir_for(workspace_root, run_id, create=False)
     if (rdir / "run_state.json").exists():
         raise EngineError("RUN_EXISTS", f"Run '{run_id}' already exists.")
-    rdir.mkdir(parents=True, exist_ok=True)
-    (rdir / "pages").mkdir(exist_ok=True)
-    (rdir / "exports").mkdir(exist_ok=True)
 
-    fc = freeze_contract(
+    contract_doc, fc, _, _ = compose_contract(
         template_alias=template_alias,
         theme_id=theme_id,
         preset_id=preset_id,
         override_path=override_path,
-        output_path=rdir / "design_contract.json",
         workspace_root=workspace_root,
     )
+
+    rdir = run_dir_for(workspace_root, run_id, create=True)
+    rdir.mkdir(parents=True, exist_ok=True)
+    (rdir / "pages").mkdir(exist_ok=True)
+    (rdir / "exports").mkdir(exist_ok=True)
+    contract_path = rdir / "design_contract.json"
+    atomic_write_json(contract_path, contract_doc)
+    fc = {**fc, "output_path": str(contract_path)}
+    run_schema = "5.0" if fact_gate == "required" else "4.0"
+    v6_state_extra: dict[str, Any] = {}
+    if contract_doc.get("template_version") == "v6" or contract_doc.get("template_assets_manifest"):
+        tdir = resolve_template_dir(template_alias)
+        snap = snapshot_bundle(tdir, rdir)
+        if isinstance(contract_doc.get("template_assets_manifest"), dict):
+            verify_bundle(tdir, contract_doc["template_assets_manifest"])
+        v6_state_extra = {
+            "template_version": "v6",
+            "template_assets_bundle_sha256": snap["bundle_sha256"],
+        }
+
     state = {
         "schema_version": "1.0",
+        "run_schema": run_schema,
+        "fact_gate": fact_gate,
         "run_id": run_id,
         "stage": "frozen",
         "authoritative_mode": "svg_authored",
@@ -538,11 +674,12 @@ def init_run(
         "contract_sha256": fc["contract_sha256"],
         "tokens_hash": fc["tokens_hash"],
         "effective_theme_hash": fc["effective_theme_hash"],
+        **v6_state_extra,
         "op_receipts": {},
         "updated_at": _utc_now(),
     }
     save_run_state(rdir, state)
-    return {"ok": True, "run_id": run_id, "run_dir": str(rdir), **fc}
+    return {"ok": True, "run_id": run_id, "run_dir": str(rdir), "run_schema": run_schema, "fact_gate": fact_gate, **v6_state_extra, **fc}
 
 
 def save_plan(
@@ -559,16 +696,18 @@ def save_plan(
                 "REWORK_CAP_EXCEEDED",
                 "Run is in 'needs_human' state; ordinary plan edits cannot clear the circuit breaker.",
             )
-        verify_contract_integrity(rdir)
+        contract = verify_contract_integrity(rdir)
+        tdir = verify_v6_run_bundle(rdir, contract)
 
         cached = _check_idempotency(state, "save-plan", caller_op_id, plan_data)
         if cached is not None:
             return cached
 
         slides = validate_plan_schema(plan_data)
+        final_plan_data = _validate_and_enrich_v6_plan(plan_data, tdir, contract) if tdir is not None else plan_data
 
         plan_doc = {
-            **plan_data,
+            **final_plan_data,
             "contract_sha256": state["contract_sha256"],
             "confirmed_at": None,
         }
@@ -596,7 +735,8 @@ def confirm_plan(
                 "REWORK_CAP_EXCEEDED",
                 "Run is in 'needs_human' state; plan reconfirmation cannot clear the circuit breaker.",
             )
-        verify_contract_integrity(rdir)
+        contract = verify_contract_integrity(rdir)
+        verify_v6_run_bundle(rdir, contract)
 
         plan_path = rdir / "storyline_plan.json"
         if not plan_path.exists():
@@ -605,6 +745,7 @@ def confirm_plan(
         validate_plan_schema(plan_doc)
         if plan_doc.get("contract_sha256") != state.get("contract_sha256"):
             raise EngineError("CONTRACT_DRIFT", "storyline_plan.json contract_sha256 does not match run contract.")
+        fact_info = verify_plan_facts(rdir, plan_doc, run_state=state)
         plan_sha = canonical_plan_sha256(plan_doc)
 
         payload = {
@@ -612,6 +753,7 @@ def confirm_plan(
             "contract_sha256": state["contract_sha256"],
             "plan_sha256": plan_sha,
             "plan_generation": int(state.get("plan_generation", 0)),
+            "confirmed_fact_base_sha256": fact_info["fact_base_sha256"] if fact_info else None,
         }
         cached = _check_idempotency(state, "confirm-plan", caller_op_id, payload)
         if cached is not None:
@@ -623,12 +765,15 @@ def confirm_plan(
 
         state["stage"] = "confirmed"
         state["confirmed_plan_sha256"] = plan_sha
+        if fact_info is not None:
+            state["confirmed_fact_base_sha256"] = fact_info["fact_base_sha256"]
         result = {
             "ok": True,
             "run_id": run_id,
             "confirmed_at": plan_doc["confirmed_at"],
             "confirmed_plan_sha256": plan_sha,
             "slide_count": len(plan_doc.get("slides", [])),
+            **({"confirmed_fact_base_sha256": fact_info["fact_base_sha256"]} if fact_info is not None else {}),
         }
         _record_idempotency(state, "confirm-plan", caller_op_id, payload, result)
         save_run_state(rdir, state)
@@ -663,6 +808,14 @@ def require_confirmed_plan(
             "PLAN_NOT_CONFIRMED",
             "storyline_plan.json was modified after confirmation or lacks confirmed digest.",
         )
+    fact_info = verify_plan_facts(rdir, plan_doc, run_state=active_state)
+    if fact_info is not None:
+        bound_fb_sha = active_state.get("confirmed_fact_base_sha256")
+        if bound_fb_sha and bound_fb_sha != fact_info["fact_base_sha256"]:
+            raise EngineError(
+                "FACT_BASE_NOT_CONFIRMED",
+                "fact_base.json changed since plan confirmation; re-confirm fact_base and plan.",
+            )
     return plan_doc
 
 
@@ -688,6 +841,14 @@ def get_slide_brief(
 
     theme_doc = contract.get("theme", {})
     profile_doc = contract.get("profile", {})
+    v6_brief_extra: dict[str, Any] = {}
+    if contract.get("template_version") == "v6" or plan_doc.get("design_language_card"):
+        eid = slide_entry.get("expression_id")
+        guide_map = plan_doc.get("layout_usage_guide") or contract.get("layout_usage_guide") or {}
+        v6_brief_extra = {
+            "layout_usage_guide": slide_entry.get("layout_usage_guide") or (guide_map.get(eid) if eid else {}),
+            "design_language_card": plan_doc.get("design_language_card") or contract.get("design_language_card") or {},
+        }
     return {
         "ok": True,
         "run_id": run_id,
@@ -702,6 +863,7 @@ def get_slide_brief(
             "effective_theme_hash": contract.get("effective_theme_hash") or theme_doc.get("effective_theme_hash"),
             "color_slots": contract.get("color_slots") or theme_doc.get("color_slots") or {},
         },
+        **v6_brief_extra,
     }
 
 
@@ -716,7 +878,8 @@ def compile_slide(
     rdir = run_dir_for(workspace_root, run_id)
     with run_lock(rdir):
         state = load_run_state(rdir)
-        verify_contract_integrity(rdir)
+        contract = verify_contract_integrity(rdir)
+        tdir = verify_v6_run_bundle(rdir, contract)
         plan_doc = require_confirmed_plan(rdir, state, check_circuit_breaker=True)
         if state.get("authoritative_mode") == "pptx_roundtrip":
             raise EngineError(
@@ -728,6 +891,15 @@ def compile_slide(
         if slide_id not in slides_by_id:
             raise EngineError("UNKNOWN_SLIDE_ID", f"Slide '{slide_id}' is not in confirmed storyline_plan.json.")
         plan_slide = slides_by_id[slide_id]
+
+        if tdir is not None:
+            tm_path = tdir / "track_manifest.json"
+            track_manifest = json.loads(tm_path.read_text(encoding="utf-8"))
+            assert_editable_variant(
+                track_manifest,
+                str(plan_slide.get("expression_id", "")),
+                str(plan_slide.get("variant_id", "")),
+            )
 
         if spec_data is not None:
             if not isinstance(spec_data, dict):

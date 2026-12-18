@@ -19,6 +19,7 @@ from pptx.enum.dml import MSO_COLOR_TYPE, MSO_FILL
 from pptx.enum.shapes import MSO_SHAPE_TYPE
 
 from .distill import resolve_template_dir
+from .distill_tracks import assert_editable_variant
 from .errors import EngineError
 from .qa_lint import lint_pre_svgs
 from .security import (
@@ -41,6 +42,7 @@ from .workflow import (
     run_lock,
     save_run_state,
     verify_contract_integrity,
+    verify_v6_run_bundle,
 )
 
 
@@ -787,6 +789,154 @@ def verify_compiled_native_objects(
     return {"charts": total_charts, "tables": total_tables}
 
 
+_REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_SHELL_SKIP_RELTYPES = frozenset({
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide",
+})
+
+
+def _assemble_onto_clean_shell(
+    compiled_pptx: Path,
+    clean_template_pptx: Path,
+    out_pptx: Path,
+) -> None:
+    """Assemble compiled slides onto clean_template.pptx shell preserving masters, layouts, and logos."""
+    if not clean_template_pptx.is_file():
+        raise EngineError(
+            "SHELL_BINDING_FAILED",
+            f"Missing clean_template.pptx shell at {clean_template_pptx}.",
+        )
+    try:
+        shell_prs = Presentation(str(clean_template_pptx))
+        comp_prs = Presentation(str(compiled_pptx))
+    except Exception as exc:
+        raise EngineError(
+            "SHELL_BINDING_FAILED",
+            f"Failed to open clean_template.pptx or compiled PPTX: {exc}",
+        ) from exc
+
+    if not shell_prs.slide_layouts:
+        raise EngineError("SHELL_BINDING_FAILED", "clean_template.pptx has no slide layouts.")
+    target_layout = shell_prs.slide_layouts[6] if len(shell_prs.slide_layouts) > 6 else shell_prs.slide_layouts[0]
+
+    for src_slide in comp_prs.slides:
+        dst_slide = shell_prs.slides.add_slide(target_layout)
+        dst_sp_tree = dst_slide._element.cSld.spTree
+        for child in list(dst_sp_tree):
+            tag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
+            if tag not in ("nvGrpSpPr", "grpSpPr"):
+                dst_sp_tree.remove(child)
+
+        rid_map: dict[str, str] = {}
+        for rel in src_slide.part.rels.values():
+            if rel.reltype in _SHELL_SKIP_RELTYPES:
+                continue
+            if rel.is_external:
+                new_rid = dst_slide.part.rels.get_or_add_ext_rel(rel.reltype, rel.target_ref)
+            else:
+                new_rid = dst_slide.part.relate_to(rel.target_part, rel.reltype)
+            rid_map[rel.rId] = new_rid
+
+        src_sp_tree = src_slide._element.cSld.spTree
+        for child in list(src_sp_tree):
+            tag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
+            if tag in ("nvGrpSpPr", "grpSpPr"):
+                continue
+            cloned = copy.deepcopy(child)
+            for elem in cloned.iter():
+                for attr in (f"{{{_REL_NS}}}id", f"{{{_REL_NS}}}embed", f"{{{_REL_NS}}}link"):
+                    val = elem.attrib.get(attr)
+                    if val and val in rid_map:
+                        elem.set(attr, rid_map[val])
+            dst_sp_tree.append(cloned)
+
+    shell_prs.save(str(out_pptx))
+
+
+def verify_shell_binding(
+    output_pptx: Path,
+    clean_template_pptx: Path,
+    *,
+    expected_native: dict[str, list[str]] | None = None,
+    ordered_slide_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Verify compiled output PPTX inherits clean_template.pptx masters, layouts, logos, and editable objects."""
+    try:
+        out_prs = Presentation(str(output_pptx))
+        clean_prs = Presentation(str(clean_template_pptx))
+    except Exception as exc:
+        raise EngineError("SHELL_BINDING_FAILED", f"Cannot open PPTX for shell verification: {exc}") from exc
+
+    if len(out_prs.slides) == 0:
+        raise EngineError("SHELL_BINDING_FAILED", "Compiled PPTX has 0 slides.")
+
+    if len(out_prs.slide_masters) < len(clean_prs.slide_masters):
+        raise EngineError(
+            "SHELL_BINDING_FAILED",
+            f"Output slide_masters count ({len(out_prs.slide_masters)}) < clean shell ({len(clean_prs.slide_masters)}).",
+        )
+    if len(out_prs.slide_layouts) < len(clean_prs.slide_layouts):
+        raise EngineError(
+            "SHELL_BINDING_FAILED",
+            f"Output slide_layouts count ({len(out_prs.slide_layouts)}) < clean shell ({len(clean_prs.slide_layouts)}).",
+        )
+
+    clean_master_names = {str(m.name).strip() for m in clean_prs.slide_masters if getattr(m, "name", None)}
+    out_master_names = {str(m.name).strip() for m in out_prs.slide_masters if getattr(m, "name", None)}
+    missing_masters = sorted(clean_master_names - out_master_names)
+    if missing_masters:
+        raise EngineError(
+            "SHELL_BINDING_FAILED",
+            f"Output PPTX missing clean shell master(s): {missing_masters}.",
+            {"missing_masters": missing_masters},
+        )
+
+    clean_layout_names = {str(l.name).strip() for l in clean_prs.slide_layouts if getattr(l, "name", None)}
+    out_layout_names = {str(l.name).strip() for l in out_prs.slide_layouts if getattr(l, "name", None)}
+    missing_layouts = sorted(clean_layout_names - out_layout_names)
+    if missing_layouts:
+        raise EngineError(
+            "SHELL_BINDING_FAILED",
+            f"Output PPTX missing clean shell layout(s): {missing_layouts}.",
+            {"missing_layouts": missing_layouts},
+        )
+
+    def _count_master_pics(prs_obj: Any) -> int:
+        cnt = 0
+        for m in prs_obj.slide_masters:
+            for sh in m.shapes:
+                if getattr(sh, "shape_type", None) == MSO_SHAPE_TYPE.PICTURE or "logo" in str(getattr(sh, "name", "")).lower():
+                    cnt += 1
+        for l in prs_obj.slide_layouts:
+            for sh in l.shapes:
+                if getattr(sh, "shape_type", None) == MSO_SHAPE_TYPE.PICTURE or "logo" in str(getattr(sh, "name", "")).lower():
+                    cnt += 1
+        return cnt
+
+    clean_logo_cnt = _count_master_pics(clean_prs)
+    out_logo_cnt = _count_master_pics(out_prs)
+    if out_logo_cnt < clean_logo_cnt:
+        raise EngineError(
+            "SHELL_BINDING_FAILED",
+            f"Output PPTX lost master/layout logo/picture objects ({out_logo_cnt} < {clean_logo_cnt}).",
+        )
+
+    editable_shapes = sum(len(s.shapes) for s in out_prs.slides)
+    if editable_shapes <= 0:
+        raise EngineError("SHELL_BINDING_FAILED", "Output PPTX contains no editable slide shapes.")
+
+    if expected_native:
+        verify_compiled_native_objects(output_pptx, expected_native, ordered_slide_ids=ordered_slide_ids)
+
+    return {
+        "master_count": len(out_prs.slide_masters),
+        "layout_count": len(out_prs.slide_layouts),
+        "logo_count": out_logo_cnt,
+        "editable_shape_count": editable_shapes,
+    }
+
+
 def build_pptx(
     workspace_root: str | Path,
     run_id: str,
@@ -797,8 +947,18 @@ def build_pptx(
     with run_lock(rdir):
         state = load_run_state(rdir)
         contract = verify_contract_integrity(rdir)
+        v6_tdir = verify_v6_run_bundle(rdir, contract)
         plan_doc = require_confirmed_plan(rdir, state, check_circuit_breaker=True)
         verify_vendor_integrity()
+
+        if v6_tdir is not None:
+            tm_data = json.loads((v6_tdir / "track_manifest.json").read_text(encoding="utf-8"))
+            for sl in plan_doc.get("slides", []):
+                assert_editable_variant(
+                    tm_data,
+                    str(sl.get("expression_id", "")),
+                    str(sl.get("variant_id", "")),
+                )
 
         active_slides = resolve_active_slides(rdir, state, plan_doc)
         if not active_slides:
@@ -972,6 +1132,19 @@ def build_pptx(
                 ordered_slide_ids=[sid for sid, _ in active_slides],
             )
 
+            shell_binding_info: dict[str, Any] | None = None
+            if v6_tdir is not None and not is_rt:
+                clean_tpl = v6_tdir / "clean_template.pptx"
+                assembled_pptx = staging / f"{run_id}.shell.pptx"
+                _assemble_onto_clean_shell(tmp_pptx, clean_tpl, assembled_pptx)
+                shell_binding_info = verify_shell_binding(
+                    assembled_pptx,
+                    clean_tpl,
+                    expected_native=expected_native,
+                    ordered_slide_ids=[sid for sid, _ in active_slides],
+                )
+                tmp_pptx = assembled_pptx
+
             roundtrip_receipt = None
             if is_rt:
                 roundtrip_receipt = parse_roundtrip_receipt(
@@ -998,6 +1171,8 @@ def build_pptx(
                 "export_sha256": export_sha,
                 "expected_native_objects": expected_native,
                 "actual_native_counts": native_counts,
+                "shell_bound": bool(v6_tdir is not None and not is_rt),
+                **({"shell_binding": shell_binding_info} if shell_binding_info is not None else {}),
                 "stale": False,
             }
             invalidate_downstream_artifacts(rdir, state, from_stage="build")
@@ -1015,6 +1190,8 @@ def build_pptx(
                 "slide_count": len(staged_svgs),
                 "native_charts_and_tables": has_native,
                 "native_counts": native_counts,
+                "shell_bound": bool(v6_tdir is not None and not is_rt),
+                **({"shell_binding": shell_binding_info} if shell_binding_info is not None else {}),
                 "pptx_structure_mode": pptx_structure_mode,
                 "fallback_reason": fallback_reason,
                 **({"roundtrip_receipt": roundtrip_receipt} if roundtrip_receipt is not None else {}),

@@ -59,6 +59,11 @@ def run_ppt_master_script(
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+    if cwd is not None:
+        cwd_str = str(cwd)
+        env["TMP"] = cwd_str
+        env["TEMP"] = cwd_str
+        env["TMPDIR"] = cwd_str
     scripts_root = str(sdir / "scripts")
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{scripts_root}{os.pathsep}{existing_pp}" if existing_pp else scripts_root

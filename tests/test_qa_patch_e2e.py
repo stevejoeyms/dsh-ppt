@@ -37,6 +37,7 @@ from ppt_expert_engine.compiler import (  # noqa: E402
 from ppt_expert_engine.contracts import freeze_contract  # noqa: E402
 from ppt_expert_engine.delivery import evaluate_delivery_gate  # noqa: E402
 from ppt_expert_engine.distill import distill_template  # noqa: E402
+from ppt_expert_engine.template_registry import confirm_template  # noqa: E402
 from ppt_expert_engine.errors import EngineError  # noqa: E402
 from ppt_expert_engine.patcher import apply_review_patch, rollback_review_patch, unpack_roundtrip  # noqa: E402
 from ppt_expert_engine.qa_lint import lint_post_pptx, lint_pre_svgs, run_qa_gate  # noqa: E402
@@ -211,7 +212,7 @@ class TestQaPatchE2E(unittest.TestCase):
     """Tests 1-6 covering plan gate, idempotency, pre/post QA lint, rework, archive_check, and E2E PPTX."""
 
     def _setup_two_slide_run(self, ws: Path, run_id: str, confirm: bool = True) -> tuple[Path, Path, Path]:
-        init_run(ws, run_id, template_alias="corp-default", theme_id="corp-navy", preset_id="consulting-async")
+        init_run(ws, run_id, template_alias="corp-default", theme_id="corp-navy", preset_id="consulting-async", fact_gate="legacy_exempt")
         save_plan(
             ws,
             run_id,
@@ -247,7 +248,7 @@ class TestQaPatchE2E(unittest.TestCase):
             self.assertEqual(list(rdir1.rglob("*.pptx")), [])
 
             # 1b. Empty out_of_scope -> save_plan rejects INVALID_PLAN; tampered on confirmed plan -> INVALID_PLAN
-            init_run(ws, "run_empty_oos")
+            init_run(ws, "run_empty_oos", fact_gate="legacy_exempt")
             with self.assertRaises(EngineError) as ctx_save:
                 save_plan(
                     ws,
@@ -290,7 +291,7 @@ class TestQaPatchE2E(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             run_id = "run_idemp"
-            init_run(ws, run_id)
+            init_run(ws, run_id, fact_gate="legacy_exempt")
             rdir = run_dir_for(ws, run_id)
 
             plan_payload = {
@@ -373,7 +374,7 @@ class TestQaPatchE2E(unittest.TestCase):
     def test_03_qa_lint_pre_full_blocking(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
-            init_run(ws, "run_pre_lint")
+            init_run(ws, "run_pre_lint", fact_gate="legacy_exempt")
             rdir = run_dir_for(ws, "run_pre_lint")
             contract = json.loads((rdir / "design_contract.json").read_text(encoding="utf-8"))
 
@@ -441,7 +442,7 @@ class TestQaPatchE2E(unittest.TestCase):
             self.assertIn("G2_ZERO_BASELINE", {f["rule_id"] for f in res_nt["findings"]})
 
             # Blind-review regression: build_pptx blocks non-compliant SVG and exports zero .pptx
-            init_run(ws, "run_pre_block", template_alias="corp-default")
+            init_run(ws, "run_pre_block", template_alias="corp-default", fact_gate="legacy_exempt")
             save_plan(
                 ws,
                 "run_pre_block",
@@ -817,7 +818,7 @@ class TestQaPatchE2E(unittest.TestCase):
             self.assertEqual(len(prs_a.slides), 2)
 
             # 6c. Track B: Native-chart SVG deck -> build_pptx(native_charts_and_tables=True) + run_qa_gate -> PASS
-            init_run(ws, "e2e_track_b", template_alias="corp-default", theme_id="corp-navy", preset_id="consulting-async")
+            init_run(ws, "e2e_track_b", template_alias="corp-default", theme_id="corp-navy", preset_id="consulting-async", fact_gate="legacy_exempt")
             save_plan(
                 ws,
                 "e2e_track_b",
@@ -860,7 +861,7 @@ class TestQaPatchE2E(unittest.TestCase):
             self.assertEqual(ctx_stale.exception.code, "STALE_BUILD_ARTIFACT")
 
             # 7b. confirm_plan digest binding & idempotency plan-change detection
-            init_run(ws, "run_plan_bind")
+            init_run(ws, "run_plan_bind", fact_gate="legacy_exempt")
             plan_v1 = {
                 "plan_schema_version": "1.0",
                 "title": "Plan V1",
@@ -964,7 +965,7 @@ class TestQaPatchE2E(unittest.TestCase):
             ws = Path(tmp)
 
             # 8a. Single-quoted data-pptx-replace-with='chart' compiles with native /ppt/charts/chart*.xml
-            init_run(ws, "run_sq_chart")
+            init_run(ws, "run_sq_chart", fact_gate="legacy_exempt")
             save_plan(
                 ws,
                 "run_sq_chart",
@@ -1045,7 +1046,7 @@ class TestQaPatchE2E(unittest.TestCase):
     def test_09_cli_error_containment_and_get_asset(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
-            init_run(ws, "run_cli")
+            init_run(ws, "run_cli", fact_gate="legacy_exempt")
 
             # Malformed inline JSON -> structured INVALID_JSON, no Python traceback
             p_bad_json = subprocess.run(
@@ -1144,7 +1145,7 @@ class TestQaPatchE2E(unittest.TestCase):
             self.assertEqual(ctx_orphan.exception.code, "NATIVE_OBJECT_DEGRADED")
 
             # 10b. save_plan rejects seq: None (INVALID_PLAN)
-            init_run(ws, "run_seq_none")
+            init_run(ws, "run_seq_none", fact_gate="legacy_exempt")
             with self.assertRaises(EngineError) as ctx_seq:
                 save_plan(
                     ws,
@@ -1158,7 +1159,7 @@ class TestQaPatchE2E(unittest.TestCase):
             self.assertEqual(ctx_seq.exception.code, "INVALID_PLAN")
 
             # 10c. Re-saving identical plan clears confirmation; old confirm op_id raises IDEMPOTENCY_CONFLICT; new op_id re-confirms and restores confirmed_plan_sha256
-            init_run(ws, "run_resave_confirm")
+            init_run(ws, "run_resave_confirm", fact_gate="legacy_exempt")
             rdir_rc = run_dir_for(ws, "run_resave_confirm", create=False)
             identical_plan = {
                 "plan_schema_version": "1.0",
@@ -1282,7 +1283,7 @@ class TestQaPatchE2E(unittest.TestCase):
     def test_11_blind_review_adoption_table_and_evidence_chain(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
-            init_run(ws, "run_v2_review")
+            init_run(ws, "run_v2_review", fact_gate="legacy_exempt")
             rdir = run_dir_for(ws, "run_v2_review", create=False)
             report_file = rdir / "review_report.json"
 
@@ -1989,7 +1990,7 @@ class TestQaPatchE2E(unittest.TestCase):
             resolved_cn = resolve_contained_path(cn_pptx, [cn_ws])
             self.assertEqual(resolved_cn.name, "季度总结.pptx")
             validate_pptx_archive(resolved_cn)
-            init_cn = init_run(cn_ws, "run_cn_ok")
+            init_cn = init_run(cn_ws, "run_cn_ok", fact_gate="legacy_exempt")
             self.assertTrue(init_cn["ok"])
 
     @staticmethod
@@ -2415,7 +2416,7 @@ class TestQaPatchE2E(unittest.TestCase):
 
                 # T-04a: Coverage carry_forward requires prior review history & prev_png_sha256;
                 # quantitative_or_takeaway_changed triggers G1/G4 re-check.
-                init_run(ws, "run_cov_fresh")
+                init_run(ws, "run_cov_fresh", fact_gate="legacy_exempt")
                 save_plan(
                     ws,
                     "run_cov_fresh",
@@ -3678,7 +3679,7 @@ class TestQaPatchE2E(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             run_id = "run_v4_p1"
-            rdir = init_run(ws, run_id, template_alias="corp-default", theme_id="corp-navy", preset_id="consulting-async")["run_dir"]
+            rdir = init_run(ws, run_id, template_alias="corp-default", theme_id="corp-navy", preset_id="consulting-async", fact_gate="legacy_exempt")["run_dir"]
             rdir_path = Path(rdir)
             contract = json.loads((rdir_path / "design_contract.json").read_text(encoding="utf-8"))
 
@@ -3931,6 +3932,8 @@ class TestQaPatchE2E(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             tdir = ws / "isolated_templates"
+            data_root = ws / "data_root"
+            tdir = data_root / "templates"
             tdir.mkdir(parents=True, exist_ok=True)
             src_corp = PROJECT_ROOT / "templates" / "corp-default"
             if src_corp.is_dir():
@@ -3939,7 +3942,14 @@ class TestQaPatchE2E(unittest.TestCase):
             if src_reg.is_file():
                 shutil.copy2(src_reg, tdir / "template_registry.yaml")
 
-            with mock.patch("ppt_expert_engine.distill._templates_dir", return_value=tdir):
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "PPT_EXPERT_DATA_ROOT": str(data_root),
+                    "PPT_EXPERT_TEST_REVIEW_TOKEN": "testtok1",
+                    "PPT_EXPERT_SKIP_HEALTH_RENDER": "1",
+                },
+            ):
                 # 1. Build a real 16:9 PPTX with a client logo, brand bar & footer directly on slide_masters[0]
                 from pptx.dml.color import RGBColor
                 from pptx.enum.shapes import MSO_SHAPE
@@ -3969,6 +3979,13 @@ class TestQaPatchE2E(unittest.TestCase):
 
                 distill_res = distill_template(src_pptx, alias="client-structured", allowed_roots=[ws])
                 self.assertTrue(distill_res["ok"])
+                _rep = json.loads((tdir / "client-structured" / "distill_report.json").read_text(encoding="utf-8"))
+                _acks = [
+                    str(w["code"]).strip()
+                    for w in (_rep.get("warnings") or [])
+                    if isinstance(w, dict) and str(w.get("code") or "").strip()
+                ]
+                confirm_template("client-structured", "testtok1", ack_codes=_acks)
 
                 # 2. Macro PPTX (vbaProject.bin) fails with UNSUPPORTED_MACRO_FORMAT and leaves registry unchanged
                 reg_before = (tdir / "template_registry.yaml").read_bytes()
@@ -3999,6 +4016,7 @@ class TestQaPatchE2E(unittest.TestCase):
                     template_alias="client-structured",
                     theme_id="template-native",
                     preset_id="consulting-async",
+                    fact_gate="legacy_exempt",
                 )
                 plan_v2 = {
                     "title": "Structured Client Deck",
@@ -4086,6 +4104,7 @@ class TestQaPatchE2E(unittest.TestCase):
                     template_alias="corp-default",
                     theme_id="corp-navy",
                     preset_id="consulting-async",
+                    fact_gate="legacy_exempt",
                 )
                 save_plan(ws, run_flat, plan_v2)
                 confirm_plan(ws, run_flat)

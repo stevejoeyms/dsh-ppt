@@ -20,6 +20,7 @@ from PIL import Image, ImageChops, ImageStat
 from pptx import Presentation
 
 from .errors import EngineError
+from .rework_evidence import build_and_write_rework_receipt
 from .security import (
     atomic_write_json,
     canonical_sha256,
@@ -616,6 +617,7 @@ def render_pptx_preview(
         "export_sha256": export_sha,
         "backend_id": renderer.backend_id,
         "fidelity_tier": renderer.fidelity_tier,
+        "dpi": dpi,
         "renderer": probe_meta,
         "output_dir": str(out_dir),
         "pages": pages,
@@ -625,6 +627,18 @@ def render_pptx_preview(
     }
 
     if rdir is not None:
+        rework_res = build_and_write_rework_receipt(
+            rdir,
+            out_dir,
+            report,
+            ordered_slide_ids,
+            diff_render_pages,
+        )
+        if rework_res is not None:
+            receipt_path, receipt_doc = rework_res
+            report["rework_receipt_path"] = str(receipt_path)
+            report["rework_receipt"] = receipt_doc
+
         atomic_write_json(out_dir / "render_report.json", report)
         atomic_write_json(rdir / "render_report.json", report)
         if convenience_dir is not None and convenience_dir != out_dir:
@@ -635,6 +649,8 @@ def render_pptx_preview(
                 cs_p = Path(cs["path"])
                 if cs_p.is_file():
                     shutil.copy2(cs_p, convenience_dir / cs_p.name)
+            if rework_res is not None and rework_res[0].is_file():
+                shutil.copy2(rework_res[0], convenience_dir / rework_res[0].name)
             atomic_write_json(convenience_dir / "render_report.json", report)
 
     return report

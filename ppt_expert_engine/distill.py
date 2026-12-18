@@ -3,20 +3,34 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
-import os
 import re
 import shutil
 import uuid
 from pathlib import Path
 from typing import Any
 
-import yaml
 from pptx import Presentation
 from pptx.enum.dml import MSO_COLOR_TYPE, MSO_FILL, MSO_THEME_COLOR
 
+from .distill_geometry import (
+    MAX_SOURCE_BYTES,
+    catalog_layouts_and_families,
+    check_source_budget,
+    map_pattern_for_layout,
+    select_representative_pages,
+)
+from .distill_style import (
+    FONT_FALLBACK_MAP,
+    analyze_template_style,
+    build_safe_font_stack,
+    extract_observed_fonts,
+)
 from .errors import EngineError
+from .runtime_paths import check_path_budget, get_staging_root, get_templates_dir
 from .security import (
+    atomic_write_bytes,
     atomic_write_json,
     atomic_write_text,
     atomic_write_yaml,
@@ -25,25 +39,15 @@ from .security import (
     resolve_contained_path,
     validate_pptx_archive,
 )
+from .template_health import generate_template_health
+from .template_registry import (
+    load_registry as _reg_load_registry,
+    registry_path as _reg_registry_path,
+    resolve_template_dir as _reg_resolve_template_dir,
+)
 from .vendor import run_ppt_master_script, verify_vendor_integrity
 
 _ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
-
-# Safe Win/Mac/WPS font fallback mapping
-FONT_FALLBACK_MAP: dict[str, dict[str, str]] = {
-    "pingfang sc": {"latin": "Arial", "ea_win": "Microsoft YaHei", "ea_mac": "PingFang SC"},
-    "hiragino sans gb": {"latin": "Arial", "ea_win": "Microsoft YaHei", "ea_mac": "PingFang SC"},
-    "source han sans cn": {"latin": "Arial", "ea_win": "Microsoft YaHei", "ea_mac": "PingFang SC"},
-    "noto sans sc": {"latin": "Arial", "ea_win": "Microsoft YaHei", "ea_mac": "PingFang SC"},
-    "microsoft yahei": {"latin": "Arial", "ea_win": "Microsoft YaHei", "ea_mac": "PingFang SC"},
-    "simhei": {"latin": "Arial", "ea_win": "SimHei", "ea_mac": "Heiti SC"},
-    "calibri": {"latin": "Arial", "ea_win": "Microsoft YaHei", "ea_mac": "PingFang SC"},
-    "arial": {"latin": "Arial", "ea_win": "Microsoft YaHei", "ea_mac": "PingFang SC"},
-    "segoe ui": {"latin": "Arial", "ea_win": "Microsoft YaHei", "ea_mac": "PingFang SC"},
-    "simsun": {"latin": "Arial", "ea_win": "SimSun", "ea_mac": "Songti SC"},
-    "dengxian": {"latin": "Arial", "ea_win": "DengXian", "ea_mac": "PingFang SC"},
-    "微软雅黑": {"latin": "Arial", "ea_win": "Microsoft YaHei", "ea_mac": "PingFang SC"},
-}
 
 DEFAULT_ZONES_6 = {
     "nav_bar": {"x": 80, "y": 28, "w": 1200, "h": 28},
@@ -56,141 +60,35 @@ DEFAULT_ZONES_6 = {
 
 
 def _templates_dir() -> Path:
-    return project_root() / "templates"
+    return get_templates_dir()
 
 
 def registry_path() -> Path:
-    return _templates_dir() / "template_registry.yaml"
+    return _reg_registry_path(templates_dir=_templates_dir())
 
 
 def load_registry() -> dict[str, Any]:
-    rp = registry_path()
-    if not rp.exists():
-        return {"version": "1.0", "templates": {}}
-    return yaml.safe_load(rp.read_text(encoding="utf-8")) or {"version": "1.0", "templates": {}}
+    return _reg_load_registry(templates_dir=_templates_dir())
 
 
 def resolve_template_dir(alias: str) -> Path:
     """Resolve an explicit registered template alias; never guess fuzzily."""
-    if not alias or not isinstance(alias, str) or not _ALIAS_RE.match(alias):
-        raise EngineError("INVALID_PATH", f"Invalid template alias format: {alias!r}")
-    reg = load_registry()
-    entries = reg.get("templates", {})
-    if alias not in entries:
-        raise EngineError("UNKNOWN_TEMPLATE_ALIAS", f"Unregistered template alias: '{alias}'")
-    tdir = resolve_contained_path(_templates_dir() / alias, [_templates_dir()])
-    if not tdir.exists():
-        raise EngineError("UNKNOWN_TEMPLATE_ALIAS", f"Template directory missing for '{alias}'")
-    return tdir
+    return _reg_resolve_template_dir(alias, templates_dir=_templates_dir())
 
 
-def _map_pattern_for_layout(layout_name: str, roles: list[str]) -> tuple[str, str]:
-    lname = layout_name.lower()
-    if any(k in lname for k in ("cover", "title slide", "封面")):
-        return "P01_cover_scope_nav", "core"
-    if any(k in lname for k in ("section", "divider", "目录", "过渡", "ending", "封底")):
-        return "P01_cover_scope_nav", "core"
-    if any(k in lname for k in ("summary", "摘要")):
-        return "P02_exec_summary", "core"
-    if any(k in lname for k in ("chart", "data", "图表", "数据")) or any("chart" in r for r in roles):
-        return "P03_chart_insight", "core"
-    if any(k in lname for k in ("compare", "two content", "comparison", "对比")):
-        return "P09_current_vs_target", "core"
-    if any(k in lname for k in ("table", "matrix", "矩阵", "表格")) or any("table" in r for r in roles):
-        return "P04_option_matrix", "core"
-    if any(k in lname for k in ("process", "flow", "流程")):
-        return "P11_process_service_blueprint", "core"
-    if any(k in lname for k in ("blank", "空白", "content", "正文")):
-        return "P02_exec_summary", "core"
-    return "P14_concept_mechanism", "long_tail"
-
-
-def _extract_observed_fonts(prs: Presentation) -> list[str]:
-    fonts: set[str] = set()
-    for master in prs.slide_masters:
-        for shape in master.shapes:
-            if shape.has_text_frame:
-                for p in shape.text_frame.paragraphs:
-                    if p.font.name:
-                        fonts.add(p.font.name)
-                    for run in p.runs:
-                        if run.font.name:
-                            fonts.add(run.font.name)
-    for slide in prs.slides:
-        for shape in slide.shapes:
-            if shape.has_text_frame:
-                for p in shape.text_frame.paragraphs:
-                    if p.font.name:
-                        fonts.add(p.font.name)
-                    for run in p.runs:
-                        if run.font.name:
-                            fonts.add(run.font.name)
-    return sorted(fonts)
-
-
-def _build_safe_font_stack(observed: list[str]) -> dict[str, Any]:
-    mapped = FONT_FALLBACK_MAP["arial"]
-    for f in observed:
-        key = f.strip().lower()
-        if key in FONT_FALLBACK_MAP:
-            mapped = FONT_FALLBACK_MAP[key]
-            break
-    return {
-        "latin": mapped["latin"],
-        "ea_win": mapped["ea_win"],
-        "ea_mac": mapped["ea_mac"],
-        "svg_font_family": f"{mapped['latin']}, {mapped['ea_win']}, sans-serif",
-        "observed_source_fonts": observed,
-        "text_margin_buffer_ratio": 0.12,
-    }
+# Backward-compatible internal aliases
+_map_pattern_for_layout = map_pattern_for_layout
+_extract_observed_fonts = extract_observed_fonts
+_build_safe_font_stack = build_safe_font_stack
 
 
 def _catalog_layouts(prs: Presentation) -> tuple[list[dict[str, Any]], int]:
-    """Deduplicate layouts by (master_idx, sorted((role, idx, quantized_bbox)...))."""
-    seen: set[tuple[Any, ...]] = set()
-    catalog: list[dict[str, Any]] = []
-    total_raw = 0
-    for m_idx, master in enumerate(prs.slide_masters):
-        for l_idx, layout in enumerate(master.slide_layouts):
-            total_raw += 1
-            roles: list[str] = []
-            ph_items: list[tuple[str, int, tuple[int, int, int, int]]] = []
-            qboxes: list[list[int]] = []
-            for ph in layout.placeholders:
-                ph_type = str(ph.placeholder_format.type).split(".")[-1].lower()
-                ph_idx = int(getattr(ph.placeholder_format, "idx", 0) or 0)
-                qbox = (
-                    round((ph.left or 0) / 100000),
-                    round((ph.top or 0) / 100000),
-                    round((ph.width or 0) / 100000),
-                    round((ph.height or 0) / 100000),
-                )
-                roles.append(ph_type)
-                ph_items.append((ph_type, ph_idx, qbox))
-                qboxes.append(list(qbox))
-            sig = (m_idx, tuple(sorted(ph_items)))
-            if sig in seen:
-                continue
-            seen.add(sig)
-            pattern_id, tier = _map_pattern_for_layout(layout.name or f"layout_{l_idx}", roles)
-            catalog.append(
-                {
-                    "layout_id": f"m{m_idx}_l{l_idx}",
-                    "name": layout.name or f"Layout {l_idx}",
-                    "master_index": m_idx,
-                    "layout_index": l_idx,
-                    "placeholder_roles": roles,
-                    "placeholder_boxes": qboxes,
-                    "mapped_pattern": pattern_id,
-                    "tier": tier,
-                }
-            )
-    return catalog, total_raw
+    res = catalog_layouts_and_families(prs)
+    return res["geometry_families"], res["raw_layout_count"]
 
 
 def _strip_sample_slides(prs: Presentation, dest: Path) -> None:
     """Create clean_template.pptx keeping masters/layouts while removing sample body slides."""
-    # Remove all non-first/non-fixed slides safely by dropping sldId XML nodes
     sld_id_lst = prs.slides._sldIdLst  # noqa: SLF001
     for sld_id in list(sld_id_lst):
         r_id = sld_id.rId
@@ -619,20 +517,69 @@ def _synthesize_workspace_spec_lock_md(
 """
 
 
+def _materialize_representative_svgs(
+    staging_dir: Path,
+    representative_pages: list[dict[str, Any]],
+    geometry_families: list[dict[str, Any]],
+) -> None:
+    """Ensure every representative_pages[].representative_svg exists under staging_dir."""
+    fam_by_id = {f["family_id"]: f for f in geometry_families if "family_id" in f}
+    for rep in representative_pages:
+        rel = rep.get("representative_svg")
+        if not rel:
+            continue
+        dest = staging_dir / rel
+        if dest.is_file():
+            continue
+        pnum = int(rep.get("page_number", 1))
+        fam = fam_by_id.get(rep.get("geometry_family_id", ""), {})
+        qboxes = fam.get("placeholder_boxes") or []
+        rects = []
+        for qb in qboxes[:12]:
+            if len(qb) == 4:
+                x = max(0, int((qb[0] / 122.0) * 1920))
+                y = max(0, int((qb[1] / 69.0) * 1080))
+                w = max(24, int((qb[2] / 122.0) * 1920))
+                h = max(24, int((qb[3] / 69.0) * 1080))
+                rects.append(
+                    f'<rect x="{x}" y="{y}" width="{w}" height="{h}" '
+                    f'fill="#DBEAFE" stroke="#3B82F6" stroke-width="2" rx="6"/>'
+                )
+        title = html.escape(f"P{pnum} | {rep.get('layout_name', '')} | {rep.get('mapped_pattern', '')}")
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">\n'
+            '  <rect width="1920" height="1080" fill="#F8FAFC"/>\n'
+            f'  <text x="64" y="64" font-family="Arial, sans-serif" font-size="28" fill="#0F172A">{title}</text>\n'
+            f'  {"".join(rects)}\n'
+            "</svg>\n"
+        )
+        atomic_write_text(dest, svg)
+
+
 def distill_template(
     source_pptx: str | Path,
     alias: str,
     force: bool = False,
     allowed_roots: list[Path] | None = None,
 ) -> dict[str, Any]:
-    """Run the 6-step offline template distillation pipeline."""
+    """Run the 6-step offline template distillation pipeline with v5 budget, health, and review gates."""
     if not alias or not isinstance(alias, str) or not _ALIAS_RE.match(alias):
         raise EngineError("INVALID_PATH", f"Invalid template alias: {alias!r}")
 
     roots = allowed_roots or [project_root(), Path.cwd()]
     src_path = resolve_contained_path(source_pptx, roots)
 
-    # Preflight checks before staging
+    if not src_path.exists() or not src_path.is_file():
+        raise EngineError("DISTILL_FAILED", f"Source PPTX not found: {src_path}")
+    file_size_bytes = src_path.stat().st_size
+    if file_size_bytes > MAX_SOURCE_BYTES:
+        raise EngineError(
+            "SOURCE_BUDGET_EXCEEDED",
+            f"Source PPTX size {file_size_bytes} bytes exceeds 128 MiB limit ({MAX_SOURCE_BYTES} bytes).",
+            {"file_size_bytes": file_size_bytes, "max_bytes": MAX_SOURCE_BYTES},
+        )
+
+    # Preflight checks before staging or calling ppt-master
     validate_pptx_archive(src_path)
     verify_vendor_integrity()
 
@@ -644,29 +591,40 @@ def distill_template(
             f"Template alias '{alias}' already exists. Pass --force to replace.",
         )
 
-    run_suffix = f"{alias}.{os.getpid()}.{uuid.uuid4().hex[:6]}"
-    staging_dir = t_root / ".staging" / run_suffix
-    backup_dir = t_root / ".backup" / run_suffix
+    try:
+        prs = Presentation(str(src_path))
+    except Exception as exc:
+        raise EngineError("DISTILL_FAILED", f"Cannot open PPTX via python-pptx: {exc}") from exc
+
+    sw = int(getattr(prs, "slide_width", 0) or 0)
+    sh = int(getattr(prs, "slide_height", 0) or 0)
+    if sw <= 0 or sh <= 0 or abs((sw / sh) - (16.0 / 9.0)) > 0.03:
+        raise EngineError(
+            "UNSUPPORTED_ASPECT_RATIO",
+            f"Only 16:9 templates are supported by distillation (got {sw}x{sh} EMU).",
+        )
+
+    # v5 Gate 1: Source budget & runtime path budget (staging + publish target) BEFORE calling ppt-master
+    budget_info = check_source_budget(src_path, prs=prs)
+    staging_root = get_staging_root(target_dir)
+    check_path_budget(staging_root, worst_relative_len=200, max_len=240, probe_write=True)
+    target_existed = target_dir.exists()
+    try:
+        check_path_budget(target_dir, worst_relative_len=200, max_len=240, probe_write=True)
+    finally:
+        if not target_existed and target_dir.exists():
+            shutil.rmtree(target_dir, ignore_errors=True)
+
+    short_id = uuid.uuid4().hex[:8]
+    staging_dir = staging_root / f"s{short_id}"
+    backup_dir = t_root / ".backup" / f"b{short_id}"
     if staging_dir.exists():
         shutil.rmtree(staging_dir)
     staging_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        try:
-            prs = Presentation(str(src_path))
-        except Exception as exc:
-            raise EngineError("DISTILL_FAILED", f"Cannot open PPTX via python-pptx: {exc}") from exc
-
-        sw = int(getattr(prs, "slide_width", 0) or 0)
-        sh = int(getattr(prs, "slide_height", 0) or 0)
-        if sw <= 0 or sh <= 0 or abs((sw / sh) - (16.0 / 9.0)) > 0.03:
-            raise EngineError(
-                "UNSUPPORTED_ASPECT_RATIO",
-                f"Only 16:9 templates are supported by distillation (got {sw}x{sh} EMU).",
-            )
-
-        # Step 1: Invoke ppt-master pptx_template_import.py (full native workspace extraction)
-        import_dir = staging_dir / "_import_work"
+        # Step 1: Invoke ppt-master pptx_template_import.py with short -o path
+        import_dir = staging_dir / "imp"
         imp_proc = run_ppt_master_script(
             "pptx_template_import.py",
             [str(src_path), "-o", str(import_dir)],
@@ -680,7 +638,6 @@ def distill_template(
                 {"stderr": imp_proc.stderr.strip()[-400:]},
             )
 
-        # Preserve native template workspace artifacts from import_dir
         for sub_name in ("analysis", "svg", "authoring-svg", "images", "icons", "templates"):
             src_sub = import_dir / sub_name
             if src_sub.is_dir():
@@ -703,14 +660,27 @@ def distill_template(
             except json.JSONDecodeError:
                 manifest = {}
 
-        observed_fonts = _extract_observed_fonts(prs)
-        typography = _build_safe_font_stack(observed_fonts)
+        # Step 2: Geometry & style analysis on clean source Presentation
+        src_prs = Presentation(str(src_path))
+        geom_res = catalog_layouts_and_families(src_prs)
+        layout_instances = geom_res["layout_instances"]
+        geometry_families = geom_res["geometry_families"]
+        total_raw = geom_res["raw_layout_count"]
+        representative_pages = select_representative_pages(
+            src_prs, layout_instances, geometry_families, max_pages=6
+        )
 
-        # Clean template without sample slides
+        native_theme = _build_native_theme(alias, manifest, prs=src_prs)
+        style_res = analyze_template_style(src_prs, native_theme=native_theme)
+        typography = style_res["typography"]
+
+        # Clean template without sample slides (Scheme B: 0-page shell)
         clean_pptx = staging_dir / "clean_template.pptx"
         _strip_sample_slides(prs, clean_pptx)
+        clean_prs = Presentation(str(clean_pptx))
+        clean_template_slide_count = len(clean_prs.slides)
 
-        # Step 2: 6-zone lock + canonical tokens_hash (no local absolute paths / timestamps)
+        # 6-zone lock + canonical tokens_hash
         tokens_immutable = {
             "schema_version": "1.0",
             "alias": alias,
@@ -739,21 +709,21 @@ def distill_template(
             "tokens_hash": tokens_hash,
         }
 
-        # Step 3: Layout catalog deduplication & mapping to 16 core patterns
-        src_prs_for_catalog = Presentation(str(src_path))
-        catalog, total_raw = _catalog_layouts(src_prs_for_catalog)
+        # Step 3: Layout catalog (preserving both geometry_families and layout_instances)
         atomic_write_yaml(
             staging_dir / "layout_catalog.yaml",
             {
                 "alias": alias,
                 "raw_layout_count": total_raw,
-                "unique_layout_count": len(catalog),
-                "layouts": catalog,
+                "unique_layout_count": len(geometry_families),
+                "geometry_family_count": len(geometry_families),
+                "layout_instance_count": len(layout_instances),
+                "layouts": geometry_families,
+                "layout_instances": layout_instances,
             },
         )
 
-        # Step 3b: Native theme extraction + workspace design_spec.md & spec_lock.md
-        native_theme = _build_native_theme(alias, manifest, prs=src_prs_for_catalog)
+        # Step 3b: Native theme & workspace specs
         native_theme_path = staging_dir / "native_theme.json"
         atomic_write_json(native_theme_path, native_theme)
 
@@ -761,7 +731,7 @@ def distill_template(
         design_spec_text = (
             imp_design_spec.read_text(encoding="utf-8")
             if imp_design_spec.is_file()
-            else _synthesize_workspace_design_spec_md(alias, catalog, typography, native_theme)
+            else _synthesize_workspace_design_spec_md(alias, geometry_families, typography, native_theme)
         )
         design_spec_path = staging_dir / "design_spec.md"
         atomic_write_text(design_spec_path, design_spec_text)
@@ -770,12 +740,12 @@ def distill_template(
         spec_lock_text = (
             imp_spec_lock.read_text(encoding="utf-8")
             if imp_spec_lock.is_file()
-            else _synthesize_workspace_spec_lock_md(alias, catalog, typography, native_theme, manifest)
+            else _synthesize_workspace_spec_lock_md(alias, geometry_families, typography, native_theme, manifest)
         )
         spec_lock_path = staging_dir / "spec_lock.md"
         atomic_write_text(spec_lock_path, spec_lock_text)
 
-        # Step 4: Concise style_card.md
+        # Step 4: Style card
         style_card = (
             f"# Style Card: {alias}\n\n"
             f"- **tokens_hash**: `{tokens_hash}`\n"
@@ -843,8 +813,31 @@ def distill_template(
                 {"findings": anchor_lint["findings"]},
             )
 
+        # Step 6b: Materialize representative SVGs + v5 health collage & distill_report.json
+        _materialize_representative_svgs(staging_dir, representative_pages, geometry_families)
+        v5_revision = canonical_sha256({"tokens_hash": tokens_hash, "nonce": short_id})[:12]
+        health_res = generate_template_health(
+            staging_dir=staging_dir,
+            alias=alias,
+            v5_revision=v5_revision,
+            source_slide_count=budget_info["slide_count"],
+            clean_template_slide_count=clean_template_slide_count,
+            layout_instance_count=len(layout_instances),
+            geometry_family_count=len(geometry_families),
+            representative_pages=representative_pages,
+            geometry_families=geometry_families,
+            observed_colors=style_res["observed_colors"],
+            font_downgrades=style_res["font_downgrades"],
+            wcag_report=style_res["wcag_report"],
+            budget_warnings=budget_info["warnings"],
+            src_path=src_path,
+        )
+
         def _sha256_file(p: Path) -> str:
             return hashlib.sha256(p.read_bytes()).hexdigest()
+
+        health_sha = _sha256_file(health_res["health_image_path"])
+        report_sha = _sha256_file(health_res["report_path"])
 
         asset_hashes = {
             "clean_template_sha256": _sha256_file(clean_pptx),
@@ -854,14 +847,19 @@ def distill_template(
             "design_spec_sha256": _sha256_file(design_spec_path),
             "spec_lock_sha256": _sha256_file(spec_lock_path),
             "native_theme_sha256": _sha256_file(native_theme_path),
+            "health_image_sha256": health_sha,
+            "distill_report_sha256": report_sha,
         }
         tokens_doc = {
             **tokens_base_doc,
+            "v5_revision": v5_revision,
             "asset_hashes": asset_hashes,
         }
         atomic_write_json(staging_dir / "tokens.json", tokens_doc)
 
-        # Transactional swap + registry update with rollback on failure
+        # Transactional swap + registry update with full rollback on failure
+        rp = registry_path()
+        reg_bytes_before = rp.read_bytes() if rp.exists() else None
         had_existing = target_dir.exists()
         if had_existing:
             if backup_dir.exists():
@@ -876,17 +874,30 @@ def distill_template(
                 "alias": alias,
                 "tokens_hash": tokens_hash,
                 "default_theme": "template-native",
-                "unique_layout_count": len(catalog),
+                "unique_layout_count": len(geometry_families),
+                "geometry_family_count": len(geometry_families),
+                "layout_instance_count": len(layout_instances),
+                "source_slide_count": budget_info["slide_count"],
+                "clean_template_slide_count": clean_template_slide_count,
+                "representative_page_count": len(representative_pages),
+                "thumbnails_rendered": health_res["thumbnails_rendered"],
+                "v5_revision": v5_revision,
+                "health_image_sha256": health_sha,
+                "distill_report_sha256": report_sha,
                 "anchor_a_svg": f"templates/{alias}/anchors/anchor_a.svg",
                 "anchor_b_svg": f"templates/{alias}/anchors/anchor_b.svg",
                 "asset_hashes": asset_hashes,
             }
-            atomic_write_yaml(registry_path(), reg)
+            atomic_write_yaml(rp, reg)
         except Exception as exc:
             if target_dir.exists():
                 shutil.rmtree(target_dir, ignore_errors=True)
             if had_existing and backup_dir.exists():
                 shutil.move(str(backup_dir), str(target_dir))
+            if reg_bytes_before is not None:
+                atomic_write_bytes(rp, reg_bytes_before)
+            elif rp.exists():
+                rp.unlink(missing_ok=True)
             raise EngineError("DISTILL_FAILED", f"Failed committing template '{alias}': {exc}") from exc
 
         if backup_dir.exists():
@@ -897,7 +908,19 @@ def distill_template(
             "alias": alias,
             "tokens_hash": tokens_hash,
             "raw_layout_count": total_raw,
-            "unique_layout_count": len(catalog),
+            "unique_layout_count": len(geometry_families),
+            "geometry_family_count": len(geometry_families),
+            "layout_instance_count": len(layout_instances),
+            "source_slide_count": budget_info["slide_count"],
+            "clean_template_slide_count": clean_template_slide_count,
+            "representative_page_count": len(representative_pages),
+            "thumbnails_rendered": health_res["thumbnails_rendered"],
+            "production_state": "review_pending",
+            "selectable": False,
+            "v5_revision": v5_revision,
+            "token_delivery": "rendered_in_template_health_png",
+            "health_image": str(target_dir / "template_health.png"),
+            "distill_report": str(target_dir / "distill_report.json"),
             "template_dir": str(target_dir),
         }
     finally:

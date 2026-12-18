@@ -9,15 +9,19 @@ import sys
 from pathlib import Path
 from typing import Any, Sequence
 
+from .attestation import strip_review_tokens
 from .compiler import build_pptx
 from .contracts import freeze_contract, list_assets
 from .delivery import evaluate_delivery_gate
 from .distill import distill_template
+from .distill_pipeline import get_job_status, rerun_stage, run_v6_m1_pipeline, run_v6_pipeline
 from .errors import EngineError
+from .facts import confirm_fact_base, save_fact_base
 from .patcher import apply_review_patch, rollback_review_patch, unpack_roundtrip
 from .qa_lint import lint_post_pptx, lint_pre_svgs, run_qa_gate
 from .render_preview import render_pptx_preview
 from .security import project_root, resolve_contained_path, resolve_writable_workspace_path
+from .theme_derivation import confirm_derived_theme, derive_theme
 from .theme_validator import load_and_validate_theme
 from .vendor import run_ppt_master_script
 from .workflow import (
@@ -222,10 +226,56 @@ def build_parser() -> argparse.ArgumentParser:
     vt = sub.add_parser("validate-theme", help="Validate a theme JSON against WCAG/75-20-5/IBCS")
     vt.add_argument("theme", help="Theme ID or path to theme JSON")
 
+    pf = sub.add_parser("preflight", help="Run deterministic environment and path budget preflight checks")
+    pf.add_argument("--workspace", default=".", help="Workspace root")
+    pf.add_argument("--mode", default=None, help="Optional preflight mode")
+    pf.add_argument("--source-pptx", default=None, help="Optional source PPTX path")
+    pf.add_argument("--data-root", default=None, help="Optional PPT_EXPERT_DATA_ROOT override")
+
     dt = sub.add_parser("distill", help="Distill a company .pptx template into templates/<alias>/")
-    dt.add_argument("source_pptx", help="Path to source .pptx template")
-    dt.add_argument("--alias", required=True, help="Explicit template alias")
+    dt.add_argument("source_pptx", nargs="?", default=None, help="Path to source .pptx template")
+    dt.add_argument("--alias", required=True, help="Explicit template or client alias")
     dt.add_argument("--force", action="store_true", help="Backup & replace existing alias")
+    dt.add_argument("--entry", choices=["standard", "case-deck"], default="standard", help="Distillation entry policy")
+    dt.add_argument("--analysis-only", action="store_true", help="Run V6 analysis-only distillation into clients/<alias>/jobs/")
+    dt.add_argument("--v6", action="store_true", help="Run full V6 production distillation pipeline (S0..S6)")
+    dt.add_argument("--resume", default=None, help="Resume an existing V6 distillation job_id")
+    dt.add_argument("--rerun-mode", choices=["R-COLOR", "R-SLIDE", "R-TRACK", "R-TABOO"], default=None, help="Partial rerun mode for V6 distillation")
+    dt.add_argument("--job-id", default=None, help="Job ID for --rerun-mode")
+    dt.add_argument("--revision", default=None, help="Optional revision context")
+    dt.add_argument("--theme", default=None, help="Theme ID, JSON path, or inline JSON for V6 distill/R-COLOR")
+    dt.add_argument("--assist-nodes", default="", help="Comma-separated optional LLM assist nodes (e.g. s2,s3,s5)")
+
+    js = sub.add_parser("job-status", help="Inspect status of a client-scoped V6 distillation job")
+    js.add_argument("--alias", required=True, help="Client alias")
+    js.add_argument("--job-id", required=True, help="Job ID")
+
+    ct = sub.add_parser("confirm-template", help="Confirm a distilled template after reviewing template_health.png")
+    ct.add_argument("--alias", required=True, help="Registered template alias")
+    ct.add_argument("--review-token", required=True, help="Review token from template_health.png")
+    ct.add_argument("--revision", default=None, help="V6 candidate revision (e.g. r_001)")
+    ct.add_argument("--base-revision", default=None, help="Expected active base revision for concurrency guard")
+    ct.add_argument("--force", action="store_true", help="Force promotion over existing active revision")
+    ct.add_argument("--ack", "--ack-codes", dest="ack_codes", nargs="+", default=None, help="Acknowledged warning/degradation codes")
+    ct.add_argument("--reviewer", default=None, help="Optional reviewer identifier")
+
+    dth = sub.add_parser("derive-theme", help="Derive a new theme on a confirmed V6 template skeleton (THEME_T1~T2)")
+    dth.add_argument("--alias", required=True, help="Confirmed template alias")
+    dth.add_argument("--theme-name", required=True, help="Derived theme name")
+    dth.add_argument("--theme", required=True, help="Theme ID, JSON path, or inline JSON")
+
+    cth = sub.add_parser("confirm-theme", help="Confirm a derived theme (THEME_T3)")
+    cth.add_argument("--alias", required=True, help="Template alias")
+    cth.add_argument("--theme-name", required=True, help="Derived theme name")
+    cth.add_argument("--review-token", required=True, help="Review token from theme_preview.png")
+    cth.add_argument("--ack", "--ack-codes", dest="ack_codes", nargs="+", default=None, help="Optional ack codes")
+    cth.add_argument("--reviewer", default="human", help="Optional reviewer identifier")
+
+    rj = sub.add_parser("reject-template", help="Reject a distilled template after reviewing template_health.png")
+    rj.add_argument("--alias", required=True, help="Registered template alias")
+    rj.add_argument("--review-token", required=True, help="Review token from template_health.png")
+    rj.add_argument("--reason", default=None, help="Optional rejection reason")
+    rj.add_argument("--reviewer", default=None, help="Optional reviewer identifier")
 
     fc = sub.add_parser("freeze-contract", help="Freeze preset + template + theme into design_contract.json")
     fc.add_argument("--template", required=True, help="Registered template alias")
@@ -246,6 +296,16 @@ def build_parser() -> argparse.ArgumentParser:
     gs = sub.add_parser("get-run-state", help="Read run_state.json and artifact summaries for a run")
     gs.add_argument("--workspace", required=True)
     gs.add_argument("--run-id", required=True)
+
+    sfb = sub.add_parser("save-fact-base", help="Save authoritative fact_base.json for a run")
+    sfb.add_argument("--workspace", required=True)
+    sfb.add_argument("--run-id", required=True)
+    sfb.add_argument("--fact-base", required=True, help="Path to fact_base JSON or inline JSON")
+
+    cfb = sub.add_parser("confirm-fact-base", help="Confirm fact_base.json with review_token")
+    cfb.add_argument("--workspace", required=True)
+    cfb.add_argument("--run-id", required=True)
+    cfb.add_argument("--review-token", required=True, help="Review token from save-fact-base")
 
     sp = sub.add_parser("save-plan", help="Save storyline_plan.json")
     sp.add_argument("--workspace", required=True)
@@ -364,26 +424,155 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "list-assets":
             res = list_assets()
         elif args.command == "get-asset":
+            from .runtime_paths import get_template_search_dirs
+
             ppt_master_root = eng_root / "third_party" / "ppt-master" / "skills" / "ppt-master"
+            template_dirs = get_template_search_dirs()
             allowed_asset_roots = [
                 eng_root / "presets",
                 eng_root / "themes",
-                eng_root / "templates",
+                *template_dirs,
                 ppt_master_root / "references",
                 ppt_master_root / "templates" / "styles",
                 ppt_master_root / "templates" / "charts",
                 ppt_master_root / "templates" / "tables",
             ]
-            asset_path = resolve_contained_path(eng_root / args.path, allowed_asset_roots)
-            if not asset_path.is_file():
+            rel_norm = args.path.replace("\\", "/").lstrip("/")
+            candidate_paths: list[Path] = []
+            if rel_norm.startswith("templates/"):
+                sub_rel = rel_norm[len("templates/") :]
+                for tdir in template_dirs:
+                    candidate_paths.append(tdir / sub_rel)
+            candidate_paths.append(eng_root / args.path)
+
+            asset_path: Path | None = None
+            for cand in candidate_paths:
+                resolved = resolve_contained_path(cand, allowed_asset_roots)
+                if resolved.is_file():
+                    asset_path = resolved
+                    break
+            if asset_path is None:
                 raise EngineError("INVALID_PATH", f"Asset not found: {args.path}")
             res = {"ok": True, "path": args.path, "content": asset_path.read_text(encoding="utf-8")}
         elif args.command == "validate-theme":
             ws_roots = [eng_root, Path(host_ws).resolve() if host_ws else Path.cwd().resolve()]
             res = {"ok": True, **load_and_validate_theme(args.theme, allowed_roots=ws_roots)}
+        elif args.command == "preflight":
+            from .preflight import run_preflight
+
+            ws = _resolve_workspace(args.workspace, host_ws)
+            pf_kwargs: dict[str, Any] = {"workspace": ws}
+            if args.mode is not None:
+                pf_kwargs["mode"] = args.mode
+            if args.source_pptx is not None:
+                pf_kwargs["source_pptx"] = args.source_pptx
+            if args.data_root is not None:
+                pf_kwargs["data_root"] = args.data_root
+            res = run_preflight(**pf_kwargs)
         elif args.command == "distill":
             ws_roots = [eng_root, Path(host_ws).resolve() if host_ws else Path.cwd().resolve()]
-            res = distill_template(args.source_pptx, alias=args.alias, force=args.force, allowed_roots=ws_roots)
+            theme_arg: Any = None
+            if args.theme:
+                stripped_t = args.theme.lstrip()
+                if stripped_t.startswith("{") or args.theme.endswith(".json"):
+                    theme_arg = _read_json_arg(args.theme, ws_roots)
+                else:
+                    theme_arg = args.theme
+            if args.rerun_mode:
+                job_id = args.job_id or args.resume
+                if not job_id:
+                    raise EngineError("INVALID_ARGUMENTS", "--rerun-mode requires --job-id.")
+                res = rerun_stage(
+                    args.alias,
+                    job_id,
+                    args.rerun_mode,
+                    src_path=args.source_pptx,
+                    theme_data=theme_arg,
+                    allowed_roots=ws_roots,
+                    assist_nodes=args.assist_nodes,
+                )
+            elif args.v6 or args.theme:
+                if not args.source_pptx and not args.resume:
+                    raise EngineError("INVALID_ARGUMENTS", "distill requires source_pptx (or --resume).")
+                res = run_v6_pipeline(
+                    args.source_pptx or "",
+                    alias=args.alias,
+                    entry=args.entry,
+                    analysis_only=bool(args.analysis_only),
+                    resume_job_id=args.resume,
+                    theme_data=theme_arg,
+                    allowed_roots=ws_roots,
+                    assist_nodes=args.assist_nodes,
+                )
+            elif args.entry == "standard" and not args.analysis_only and not args.resume:
+                if not args.source_pptx:
+                    raise EngineError("INVALID_ARGUMENTS", "distill requires source_pptx.")
+                res = distill_template(args.source_pptx, alias=args.alias, force=args.force, allowed_roots=ws_roots)
+            else:
+                if not args.source_pptx and not args.resume:
+                    raise EngineError("INVALID_ARGUMENTS", "distill requires source_pptx (or --resume).")
+                res = run_v6_m1_pipeline(
+                    args.source_pptx or "",
+                    alias=args.alias,
+                    entry=args.entry,
+                    analysis_only=bool(args.analysis_only),
+                    resume_job_id=args.resume,
+                    allowed_roots=ws_roots,
+                    assist_nodes=args.assist_nodes,
+                )
+        elif args.command == "job-status":
+            res = get_job_status(args.alias, args.job_id)
+        elif args.command == "confirm-template":
+            from .template_registry import confirm_template, confirm_v6_template
+
+            ack_codes = _parse_finding_ids(args.ack_codes) or []
+            if args.revision:
+                res = confirm_v6_template(
+                    alias=args.alias,
+                    revision=args.revision,
+                    token=args.review_token,
+                    ack_codes=ack_codes,
+                    expected_base_revision=args.base_revision,
+                    reviewer=args.reviewer or "human",
+                    force=bool(args.force),
+                )
+            else:
+                res = confirm_template(
+                    alias=args.alias,
+                    review_token=args.review_token,
+                    ack_codes=ack_codes,
+                    reviewer=args.reviewer,
+                )
+        elif args.command == "derive-theme":
+            ws_roots = [eng_root, Path(host_ws).resolve() if host_ws else Path.cwd().resolve()]
+            stripped_t = args.theme.lstrip()
+            if stripped_t.startswith("{") or args.theme.endswith(".json"):
+                theme_obj = _read_json_arg(args.theme, ws_roots)
+            else:
+                theme_obj = load_and_validate_theme(args.theme, allowed_roots=ws_roots)["theme"]
+            res = derive_theme(
+                alias=args.alias,
+                theme_name=args.theme_name,
+                theme_data=theme_obj,
+            )
+        elif args.command == "confirm-theme":
+            ack_codes = _parse_finding_ids(args.ack_codes) or []
+            res = confirm_derived_theme(
+                alias=args.alias,
+                theme_name=args.theme_name,
+                token=args.review_token,
+                ack_codes=ack_codes,
+                reviewer=args.reviewer,
+            )
+        elif args.command == "reject-template":
+            from .template_registry import reject_template
+
+            res = reject_template(
+                alias=args.alias,
+                review_token=args.review_token,
+                reason=args.reason,
+                reviewer=args.reviewer,
+            )
         elif args.command == "freeze-contract":
             ws = _resolve_workspace(args.workspace, host_ws)
             res = freeze_contract(
@@ -408,6 +597,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             ws = _resolve_workspace(args.workspace, host_ws)
             details = get_run_details(ws, args.run_id)
             res = {"ok": True, "state": details, **{k: v for k, v in details.items() if k != "ok"}}
+        elif args.command == "save-fact-base":
+            ws = _resolve_workspace(args.workspace, host_ws)
+            fb_obj = _read_json_arg(args.fact_base, [ws, eng_root])
+            res = save_fact_base(ws, args.run_id, fb_obj)
+        elif args.command == "confirm-fact-base":
+            ws = _resolve_workspace(args.workspace, host_ws)
+            res = confirm_fact_base(ws, args.run_id, args.review_token)
         elif args.command == "save-plan":
             ws = _resolve_workspace(args.workspace, host_ws)
             plan_obj = _read_json_arg(args.plan, [ws, eng_root])
@@ -458,13 +654,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "qa-lint":
             ws = _resolve_workspace(args.workspace, host_ws)
             rdir = run_dir_for(ws, args.run_id, create=False)
-            allowed = [ws, eng_root]
+            allowed = [ws]
             if args.stage == "pre":
                 contract = verify_contract_integrity(rdir)
                 state = load_run_state(rdir)
                 is_rt = state.get("authoritative_mode") == "pptx_roundtrip"
                 if args.target:
-                    svgs = [resolve_contained_path(args.target, allowed)]
+                    target_svg = resolve_contained_path(args.target, allowed)
+                    if not target_svg.is_file():
+                        raise EngineError("INVALID_PATH", f"Target SVG not found: {args.target}")
+                    svgs = [target_svg]
                 elif is_rt:
                     rt_dir_raw = state.get("active_roundtrip_dir")
                     if not rt_dir_raw:
@@ -484,6 +683,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 state = load_run_state(rdir)
                 if args.target:
                     target_pptx = resolve_contained_path(args.target, allowed)
+                    if not target_pptx.is_file():
+                        raise EngineError("INVALID_PATH", f"Target PPTX not found: {args.target}")
                 else:
                     target_pptx = Path(state.get("export_pptx", rdir / "exports" / f"{args.run_id}.pptx"))
                 res = lint_post_pptx(target_pptx)
@@ -540,14 +741,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         else:
             raise EngineError("UNKNOWN_COMMAND", f"Unknown command: {args.command}")
-        print(json.dumps(res, ensure_ascii=False, indent=2, allow_nan=False))
+        print(json.dumps(strip_review_tokens(res), ensure_ascii=False, indent=2, allow_nan=False))
         return 0
     except EngineError as err:
-        print(json.dumps(err.to_dict(), ensure_ascii=False, indent=2))
+        print(json.dumps(strip_review_tokens(err.to_dict()), ensure_ascii=False, indent=2))
         return 2
     except Exception as exc:
         err = EngineError("INTERNAL_ERROR", f"Unexpected engine error: {exc}")
-        print(json.dumps(err.to_dict(), ensure_ascii=False, indent=2))
+        print(json.dumps(strip_review_tokens(err.to_dict()), ensure_ascii=False, indent=2))
         return 2
 
 
