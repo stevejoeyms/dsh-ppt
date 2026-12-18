@@ -6,7 +6,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$PackageRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path,
+    [string]$PackageRoot = "",
     [string]$PopplerDir = "",
     [switch]$SkipLibreOffice,
     [switch]$SkipPoppler,
@@ -15,6 +15,21 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+if (-not $PackageRoot) {
+    $scriptDir = $PSScriptRoot
+    if (-not $scriptDir -and $MyInvocation.MyCommand.Path) {
+        $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+    }
+    if (-not $scriptDir) {
+        $scriptDir = (Get-Location).Path
+    }
+    if ((Split-Path -Leaf $scriptDir) -eq "scripts") {
+        $PackageRoot = (Resolve-Path (Join-Path $scriptDir "..")).Path
+    } else {
+        $PackageRoot = (Resolve-Path $scriptDir).Path
+    }
+}
 
 if (-not $PopplerDir) {
     $PopplerDir = Join-Path (Split-Path -Parent $PackageRoot) "poppler"
@@ -64,17 +79,20 @@ $existingSoffice = Get-Command soffice -ErrorAction SilentlyContinue
 if ($existingSoffice) {
     $loProg = Split-Path -Parent $existingSoffice.Source
 } else {
-    $loCandidates = @(
-        (Join-Path $env:ProgramFiles "LibreOffice\program"),
-        (Join-Path ${env:ProgramFiles(x86)} "LibreOffice\program")
-    )
+    $loCandidates = @()
+    if ($env:ProgramFiles) {
+        $loCandidates += (Join-Path $env:ProgramFiles "LibreOffice\program")
+    }
+    if (${env:ProgramFiles(x86)}) {
+        $loCandidates += (Join-Path ${env:ProgramFiles(x86)} "LibreOffice\program")
+    }
     $loProg = $loCandidates | Where-Object { $_ -and (Test-Path (Join-Path $_ "soffice.exe")) } | Select-Object -First 1
 }
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if (-not $userPath) { $userPath = "" }
 $candidates = @()
 if ($popplerBin) { $candidates += $popplerBin }
-if (Test-Path $loProg) { $candidates += $loProg }
+if ($loProg -and (Test-Path $loProg)) { $candidates += $loProg }
 $toAdd = $candidates | Where-Object { $_ -and ($userPath -notlike "*$_*") }
 if ($toAdd.Count -gt 0) {
     $newPath = ($userPath.TrimEnd(";") + ";" + ($toAdd -join ";")).TrimStart(";")
@@ -90,6 +108,7 @@ if (-not $SkipPython) {
     Write-Host "[4/5] Provisioning offline Python .venv at $venvDir..."
     if (-not (Test-Path $venvPy)) {
         python -m venv $venvDir
+        if ($LASTEXITCODE -ne 0) { throw "python -m venv failed with exit code $LASTEXITCODE" }
     }
     $wheelsDir = Join-Path $PackageRoot "wheels_win64"
     $reqFile = Join-Path $PackageRoot "requirements.txt"
@@ -98,7 +117,9 @@ if (-not $SkipPython) {
     } else {
         & $venvPy -m pip install -r $reqFile
     }
+    if ($LASTEXITCODE -ne 0) { throw "pip install failed with exit code $LASTEXITCODE" }
     & $venvPy -c "import defusedxml, yaml, pptx, lxml, PIL, xlsxwriter; print('PY_DEPS_OK')"
+    if ($LASTEXITCODE -ne 0) { throw "Python dependency import check failed with exit code $LASTEXITCODE" }
 } else {
     Write-Host "[4/5] Skipping Python .venv setup."
 }
