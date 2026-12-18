@@ -26,6 +26,12 @@ DSH Presentation Expert 是一个面向 DSH 宿主的原生可编辑 PPT 生成�
 python3 scripts/bootstrap_env.py
 ```
 
+Windows 离线安装包（`local-ppt-expert-win-offline-0.1.0.tgz`）解压后可直接以管理员 PowerShell 一键安装渲染器、离线依赖与环境变量：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\install_win_offline.ps1
+```
+
 ### 2. 装配到 DSH Desktop
 
 在 `~/.dsh/profiles/desktop/package.json` 中添加插件依赖并加入 `dsh.profile.bundles`：
