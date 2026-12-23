@@ -575,6 +575,19 @@ def index_pages(
             fp_input = f"{job_salt}|{page_id}|{geometry_signature}|{'|'.join(raw_text_chunks)}"
             content_fingerprint = hashlib.sha256(fp_input.encode("utf-8")).hexdigest()
 
+            # Text-aware duplicate signature: pure-digit tokens (page numbers) dropped and
+            # whitespace folded; None when normalized text is too short to be discriminative.
+            norm_chunks = [
+                " ".join(t for t in chunk.strip().lower().split() if not t.isdigit())
+                for chunk in raw_text_chunks
+            ]
+            norm_text = "|".join(c for c in norm_chunks if c)
+            text_signature = (
+                hashlib.sha256(norm_text.encode("utf-8")).hexdigest()[:16]
+                if len(norm_text.replace("|", "").replace(" ", "")) >= 8
+                else None
+            )
+
             pages.append(
                 {
                     "page_id": page_id,
@@ -590,6 +603,7 @@ def index_pages(
                     "objects": objects,
                     "geometry_signature": geometry_signature,
                     "content_fingerprint": content_fingerprint,
+                    "text_signature": text_signature,
                     "risk_flags": page_risks,
                 }
             )

@@ -11,7 +11,12 @@ from .attestation import generate_review_token, strip_review_tokens, token_sha25
 from .distill_assist import AssistConfig, AssistTracker, parse_assist_nodes
 from .distill_catalog import build_catalog
 from .distill_index import index_pages, preflight_source, triage
-from .distill_preview import build_preview_deck, evaluate_m1_gate, evaluate_v6_gate
+from .distill_preview import (
+    build_mode_review_manifest,
+    build_preview_deck,
+    evaluate_m1_gate,
+    evaluate_v6_gate,
+)
 from .distill_render import render_selected
 from .distill_sanitize import sanitize_package
 from .distill_schemas import SCHEMA_VERSION, validate_document
@@ -169,6 +174,12 @@ def run_v6_m1_pipeline(
             preview_pptx,
             analysis_only=True,
         )
+        build_mode_review_manifest(
+            s2_catalog,
+            s3_res["rendered_png_map"],
+            analysis_dir / "mode_review_manifest.json",
+            base_dir=analysis_dir,
+        )
 
         mode_counts_by_pattern: dict[str, int] = {}
         for m in s2_catalog.get("expression_modes", []):
@@ -207,6 +218,8 @@ def run_v6_m1_pipeline(
             "assist_status": assist_tracker.assist_status,
             "llm_call_count": assist_tracker.llm_call_count,
             "preview_pptx": "preview_by_mode.pptx",
+            "preview_purpose": "human_preview_only",
+            "mode_review_manifest": "mode_review_manifest.json",
             "health_image": "template_health.png",
         }
         validate_document("distill_report", report, error_code="DISTILL_FAILED")
@@ -509,6 +522,13 @@ def _execute_v6_production_stages(
             preview_pptx,
             analysis_only=False,
         )
+        build_mode_review_manifest(
+            s2_catalog,
+            s3_res["rendered_png_map"],
+            cand_dir / "mode_review_manifest.json",
+            base_dir=cand_dir,
+            track_manifest=track_manifest,
+        )
 
         review_token = generate_review_token()
         review_token_hash = token_sha256(review_token)
@@ -559,6 +579,8 @@ def _execute_v6_production_stages(
             "assist_status": tracker.assist_status,
             "llm_call_count": tracker.llm_call_count,
             "preview_pptx": "preview_by_mode.pptx",
+            "preview_purpose": "human_preview_only",
+            "mode_review_manifest": "mode_review_manifest.json",
             "health_image": "template_health.png",
         }
         validate_document("distill_report", report, error_code="DISTILL_FAILED")
@@ -616,6 +638,7 @@ def _execute_v6_production_stages(
             "job_dir": str(job_dir),
             "candidate_dir": str(cand_dir),
             "preview_pptx": str(cand_dir / "preview_by_mode.pptx"),
+            "mode_review_manifest": str(cand_dir / "mode_review_manifest.json"),
             "health_image": str(cand_dir / "template_health.png"),
             "distill_report": str(cand_dir / "distill_report.json"),
         }

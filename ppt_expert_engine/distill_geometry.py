@@ -65,6 +65,18 @@ def get_budget_policy(entry: str) -> SourceBudgetPolicy:
     )
 
 
+def _suggest_feasible_entry(entry: str, file_size_bytes: int, slide_count: int) -> dict[str, str] | None:
+    """Return an actionable alternate-entry suggestion when the other channel fits the source."""
+    if entry == "standard":
+        alt = CASE_DECK_POLICY
+        if slide_count >= alt.min_slides and file_size_bytes <= alt.max_bytes:
+            return {
+                "suggested_entry": alt.entry,
+                "suggested_command": f"distill <source.pptx> --alias <alias> --entry {alt.entry}",
+            }
+    return None
+
+
 def check_entry_budget(
     entry: str,
     file_size_bytes: int,
@@ -103,18 +115,20 @@ def check_entry_budget(
         violations.append(f"raw_layout_count={raw_layout_count} > {policy.max_raw_layouts}")
 
     if violations:
-        raise EngineError(
-            "SOURCE_BUDGET_EXCEEDED",
-            f"Source PPTX exceeds {entry} distillation budget: {'; '.join(violations)}.",
-            {
-                "entry": entry,
-                "file_size_bytes": file_size_bytes,
-                "slide_count": slide_count,
-                "master_count": master_count,
-                "raw_layout_count": raw_layout_count,
-                "violations": violations,
-            },
-        )
+        details: dict[str, Any] = {
+            "entry": entry,
+            "file_size_bytes": file_size_bytes,
+            "slide_count": slide_count,
+            "master_count": master_count,
+            "raw_layout_count": raw_layout_count,
+            "violations": violations,
+        }
+        message = f"Source PPTX exceeds {entry} distillation budget: {'; '.join(violations)}."
+        suggestion = _suggest_feasible_entry(entry, file_size_bytes, slide_count)
+        if suggestion is not None:
+            details.update(suggestion)
+            message += f" Feasible alternative: rerun with --entry {suggestion['suggested_entry']}."
+        raise EngineError("SOURCE_BUDGET_EXCEEDED", message, details)
 
     warnings: list[dict[str, str]] = []
     if policy.warn_slide_threshold is not None and slide_count >= policy.warn_slide_threshold:

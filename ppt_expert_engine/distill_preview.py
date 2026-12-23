@@ -11,7 +11,9 @@ from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.util import Emu, Inches, Pt
 
+from .distill_schemas import SCHEMA_VERSION
 from .errors import EngineError
+from .security import atomic_write_json
 
 _SLIDE_WIDTH_EMU = Emu(12192000)   # 13.333 in (16:9)
 _SLIDE_HEIGHT_EMU = Emu(6858000)   # 7.5 in (16:9)
@@ -102,6 +104,8 @@ def evaluate_v6_gate(
 
     for w in (catalog.get("warnings") or []):
         if isinstance(w, dict):
+            if str(w.get("severity") or "warning").lower() == "info":
+                continue
             code = str(w.get("code") or "").strip()
             msg = str(w.get("message") or code)
             if code:
@@ -161,6 +165,13 @@ def build_preview_deck(
     prs.slide_width = _SLIDE_WIDTH_EMU
     prs.slide_height = _SLIDE_HEIGHT_EMU
     blank_layout = prs.slide_layouts[6]
+
+    core = prs.core_properties
+    core.title = "Distillation Mode Preview"
+    core.subject = "human_preview_only"
+    core.comments = (
+        "Human review artifact only; not a delivery template and never a compile source."
+    )
 
     for variant in variants:
         page_id = str(variant.get("page_id", ""))
@@ -226,4 +237,77 @@ def build_preview_deck(
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
 
+    return out_path
+
+
+def build_mode_review_manifest(
+    catalog: dict[str, Any],
+    rendered_png_map: Mapping[str, str | Path],
+    out_json: Path | str,
+    *,
+    base_dir: Path | str,
+    track_manifest: dict[str, Any] | None = None,
+) -> Path:
+    """Write sanitized mode_review_manifest.json for human mode review.
+
+    Contains only structural metadata (page numbers, relative PNG paths, track,
+    classification_reason, geometry_family_id). No business text, no absolute paths.
+    """
+    base = Path(base_dir)
+    track_by_variant: dict[str, dict[str, Any]] = {}
+    if isinstance(track_manifest, dict):
+        for entry in track_manifest.get("variants", []):
+            if isinstance(entry, dict):
+                track_by_variant[str(entry.get("variant_id", ""))] = entry
+
+    selected_variants = list(catalog.get("selected_variants") or [])
+    modes_out: list[dict[str, Any]] = []
+    for mode in catalog.get("expression_modes", []):
+        eid = str(mode.get("expression_id", ""))
+        features = mode.get("expression_features", {}) or {}
+        variants_out: list[dict[str, Any]] = []
+        for v in selected_variants:
+            if str(v.get("expression_id", "")) != eid:
+                continue
+            vid = str(v.get("variant_id", ""))
+            png_raw = rendered_png_map.get(str(v.get("page_id", "")))
+            png_rel = ""
+            if png_raw:
+                try:
+                    png_rel = os.path.relpath(Path(png_raw), base)
+                except ValueError:
+                    png_rel = Path(png_raw).name
+            t_entry = track_by_variant.get(vid, {})
+            variants_out.append(
+                {
+                    "variant_id": vid,
+                    "page_number": v.get("page_number"),
+                    "preview_png": png_rel,
+                    "track": t_entry.get("track", "unassigned"),
+                    "classification_reason": t_entry.get("classification_reason", ""),
+                    "geometry_family_id": str(
+                        v.get("geometry_family_id")
+                        or mode.get("geometry_family_id")
+                        or ""
+                    ),
+                }
+            )
+        modes_out.append(
+            {
+                "expression_id": eid,
+                "mapped_pattern": mode.get("mapped_pattern", ""),
+                "primary_visual_carrier": features.get("primary_visual_carrier", ""),
+                "variant_count": len(variants_out),
+                "variants": variants_out,
+            }
+        )
+
+    manifest: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "purpose": "human_preview_only",
+        "mode_count": len(modes_out),
+        "modes": modes_out,
+    }
+    out_path = Path(out_json)
+    atomic_write_json(out_path, manifest)
     return out_path

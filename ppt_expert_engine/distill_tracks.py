@@ -9,8 +9,9 @@ from .distill_schemas import SCHEMA_VERSION, validate_document
 from .errors import EngineError
 from .security import atomic_write_json
 
-_UNEDITABLE_CARRIERS = frozenset({"grouped_diagram", "diagram_connector"})
-_UNEDITABLE_RISKS = frozenset({"uneditable_vector", "complex_group", "3d_chart", "smartart"})
+_UNEDITABLE_RISKS = frozenset({"uneditable_vector", "3d_chart", "smartart"})
+_RASTER_DOMINANT_CARRIERS = frozenset({"image"})
+_REVIEWABLE_STRUCTURE_RISKS = frozenset({"complex_group"})
 
 
 def _classify_variant_track(
@@ -18,7 +19,12 @@ def _classify_variant_track(
     mode_features: dict[str, Any],
     checklist_entry: dict[str, Any],
 ) -> tuple[str, str]:
-    """Return (track, reason) for a variant: 'A' (editable) or 'B' (reference_only)."""
+    """Return (track, reason) for a variant: 'A' (editable) or 'B' (reference_only).
+
+    Track B is reserved for genuinely uneditable carriers (raster-dominant pages,
+    3D charts, SmartArt, uneditable vectors). Connector/group-heavy native DrawingML
+    diagrams are structurally abstractable and stay Track A candidates.
+    """
     if variant.get("force_track") in ("A", "B"):
         t = str(variant["force_track"])
         return t, "explicit_override"
@@ -27,12 +33,15 @@ def _classify_variant_track(
     subtype = str(mode_features.get("chart_or_table_subtype", "none")).lower()
     risks = set(checklist_entry.get("risk_flags", []))
 
-    if carrier in _UNEDITABLE_CARRIERS:
-        return "B", f"complex_carrier:{carrier}"
+    if carrier in _RASTER_DOMINANT_CARRIERS:
+        return "B", f"raster_dominant_carrier:{carrier}"
     if "3d" in subtype:
         return "B", f"unsupported_3d_chart:{subtype}"
     if risks & _UNEDITABLE_RISKS:
         return "B", f"uneditable_risk:{','.join(sorted(risks & _UNEDITABLE_RISKS))}"
+    if carrier in ("diagram_connector", "grouped_diagram"):
+        note = "+complex_group_review" if risks & _REVIEWABLE_STRUCTURE_RISKS else ""
+        return "A", f"native_diagram_editable{note}"
 
     return "A", "native_editable_shell"
 

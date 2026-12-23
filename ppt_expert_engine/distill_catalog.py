@@ -12,6 +12,7 @@ from .distill_schemas import SCHEMA_VERSION, validate_document
 from .errors import EngineError
 
 DISTANCE_THRESHOLD = 0.12
+NEAR_DUPLICATE_PROBE_THRESHOLD = 0.30
 MIN_VARIANTS_PER_MODE = 3
 MAX_VARIANTS_PER_MODE = 5
 
@@ -175,6 +176,37 @@ def _density_distance(a: str, b: str) -> float:
     return 0.5 * abs(order.get(a, 1) - order.get(b, 1))
 
 
+def _tolerant_matched_count(boxes_a: frozenset, boxes_b: frozenset) -> int:
+    """Count boxes of A matched in B within +/-1 quantization grid cell (same role)."""
+    remaining = list(boxes_b)
+    matched = 0
+    for ba in boxes_a:
+        for i, bb in enumerate(remaining):
+            if ba[0] == bb[0] and all(abs(ba[k] - bb[k]) <= 1 for k in (1, 2, 3, 4)):
+                matched += 1
+                remaining.pop(i)
+                break
+    return matched
+
+
+def _is_text_duplicate(
+    anchor_page: dict[str, Any],
+    anchor_feat: dict[str, Any],
+    page: dict[str, Any],
+    feat: dict[str, Any],
+) -> bool:
+    """Verbatim-duplicate pages (modulo page-number digits) sharing identical hard-split keys."""
+    sig_a = anchor_page.get("text_signature")
+    sig_b = page.get("text_signature")
+    if not sig_a or not sig_b or sig_a != sig_b:
+        return False
+    return (
+        anchor_feat["role_position_key"] == feat["role_position_key"]
+        and anchor_feat["primary_visual_carrier"] == feat["primary_visual_carrier"]
+        and anchor_feat["chart_or_table_subtype"] == feat["chart_or_table_subtype"]
+    )
+
+
 def _expression_distance(
     page_a: dict[str, Any],
     feat_a: dict[str, Any],
@@ -194,8 +226,9 @@ def _expression_distance(
     else:
         boxes_a = feat_a["_geom_boxes"]
         boxes_b = feat_b["_geom_boxes"]
-        union = boxes_a | boxes_b
-        geom_dist = 1.0 - (len(boxes_a & boxes_b) / len(union)) if union else 0.0
+        union_size = max(len(boxes_a), len(boxes_b))
+        matched = _tolerant_matched_count(boxes_a, boxes_b)
+        geom_dist = 1.0 - (matched / union_size) if union_size else 0.0
 
     topo_match = feat_a["content_region_topology"] == feat_b["content_region_topology"]
     order_match = feat_a["reading_order"] == feat_b["reading_order"]
@@ -389,6 +422,10 @@ def build_catalog(
         best_dist = DISTANCE_THRESHOLD + 1.0
         for c_idx, cluster in enumerate(clusters):
             anchor_page, anchor_feat = cluster[0]
+            if _is_text_duplicate(anchor_page, anchor_feat, page, feat):
+                best_cluster_idx = c_idx
+                best_dist = 0.0
+                break
             dist = _expression_distance(anchor_page, anchor_feat, page, feat)
             if dist is not None and dist <= DISTANCE_THRESHOLD and dist < best_dist:
                 best_dist = dist
@@ -400,7 +437,8 @@ def build_catalog(
 
     expression_modes: list[dict[str, Any]] = []
     selected_variants: list[dict[str, Any]] = []
-    warnings: list[dict[str, str]] = []
+    warnings: list[dict[str, Any]] = []
+    mode_anchors: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
     node_tracker = assist_tracker if assist_tracker is not None else AssistTracker()
     calls_before = node_tracker.llm_call_count
 
@@ -444,10 +482,12 @@ def build_catalog(
             warnings.append(
                 {
                     "code": "VARIANT_SCARCITY",
+                    "severity": "info",
                     "expression_id": expression_id,
                     "message": (
                         f"Expression mode '{expression_id}' has only {len(variants)} distinct variant(s) "
-                        f"(< {MIN_VARIANTS_PER_MODE}); retained without duplication."
+                        f"(< {MIN_VARIANTS_PER_MODE}); retained without duplication. Single-variant modes "
+                        "are normal in enterprise decks (info only, not an ack item)."
                     ),
                 }
             )
@@ -469,6 +509,26 @@ def build_catalog(
                 "expression_features": clean_features,
             }
         )
+        mode_anchors.append((expression_id, anchor_page, anchor_feat))
+
+    for i in range(len(mode_anchors)):
+        id_a, page_a, feat_a = mode_anchors[i]
+        for j in range(i + 1, len(mode_anchors)):
+            id_b, page_b, feat_b = mode_anchors[j]
+            probe = _expression_distance(page_a, feat_a, page_b, feat_b)
+            if probe is not None and DISTANCE_THRESHOLD < probe <= NEAR_DUPLICATE_PROBE_THRESHOLD:
+                warnings.append(
+                    {
+                        "code": "NEAR_DUPLICATE_MODE_SPLIT",
+                        "severity": "warning",
+                        "expression_ids": [id_a, id_b],
+                        "message": (
+                            f"Modes '{id_a}' and '{id_b}' share identical hard-split keys with near-identical "
+                            f"anchor geometry (distance {probe:.3f} <= {NEAR_DUPLICATE_PROBE_THRESHOLD}); "
+                            "review whether they are a missed merge."
+                        ),
+                    }
+                )
 
     hidden_count = len(hidden_pages)
     excluded_visible_count = len(excluded_pages) - hidden_count
