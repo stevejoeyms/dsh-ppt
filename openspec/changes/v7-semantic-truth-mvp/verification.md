@@ -14,7 +14,7 @@
 | SKILL 三副本一致 | `md5 -q plugins/... .dsh/... ~/.dsh/...` | **三份均 `ee0ab703e0c62dcb0cdc7867768562b1`** |
 | vendor 零改动 | `git status --porcelain third_party/ppt-master` | **空（干净）** |
 | 插件白名单 LOC | `wc -l plugins/ppt-expert/index.js` | **161 ≤ 250** |
-| 完整 Gate 脚本 | `scripts/run_gate.py` | **PASS**（6 步全 PASS：vendor_attribution_guard / offline_deps_audit / python_unittest 96 passed 165.0s / python_pytest_v7 61 passed / node_plugin_contract 12 pass / openspec_validate 5 passed；场景 **62/62 PASS** 含 AC-52..62）。报告 `.gate/latest/report.json`，`tree_digest=23e0956e36033de1292859e389d18e2156d6fd274b1d634e123644eece32e7dd`（该轮 `head=UNCOMMITTED`，封板提交后复跑以取得提交态 head） |
+| 完整 Gate 脚本 | `scripts/run_gate.py` | **PASS**（6 步全 PASS：vendor_attribution_guard / offline_deps_audit / python_unittest 96 passed 165.0s / python_pytest_v7 61 passed / node_plugin_contract 12 pass / openspec_validate 5 passed；场景 **62/62 PASS** 含 AC-52..62）。报告 `.gate/latest/report.json`，`tree_digest=23e0956e36033de1292859e389d18e2156d6fd274b1d634e123644eece32e7dd`；提交态复跑 `head=7f33a65b41d6e62d77bdabe81eff3a32e99be5e4`（封板提交），`scripts/archive_check.py --require-committed` → `{"ok": true, "errors": []}` |
 
 > 封板补强（本轮 Gate 前）：发现 Gate 原 `python_unittest`（`unittest discover`）不会执行 pytest 风格的 v7 新测试（61 个），且场景表只覆盖 AC-01..51 —— 已新增 `python_pytest_v7` 必需步骤并在 `SCENARIO_EVIDENCE_MAP` / `REQUIRED_SCENARIOS` 纳入 AC-52..62 证据；离线包 `dist/*.tgz` 已按当前 `scripts/`、引擎与插件负载重建使 `offline_deps_audit` 通过。
 
