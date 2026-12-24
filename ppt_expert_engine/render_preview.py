@@ -123,6 +123,9 @@ class LibreOfficeRenderer:
 
     @staticmethod
     def _find_soffice() -> str | None:
+        override = str(os.environ.get("PPT_EXPERT_SOFFICE") or "").strip().strip('"')
+        if override and Path(override).is_file():
+            return str(Path(override))
         found = shutil.which("soffice") or shutil.which("libreoffice")
         if found:
             return found
@@ -134,6 +137,9 @@ class LibreOfficeRenderer:
 
     @staticmethod
     def _find_pdftoppm() -> str | None:
+        override = str(os.environ.get("PPT_EXPERT_PDFTOPPM") or "").strip().strip('"')
+        if override and Path(override).is_file():
+            return str(Path(override))
         found = shutil.which("pdftoppm")
         if found:
             return found

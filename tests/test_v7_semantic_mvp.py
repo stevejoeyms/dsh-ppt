@@ -648,3 +648,35 @@ class TestComBackend:
         assert report["failure_code"] == "RENDERER_UNAVAILABLE"
         assert report["checks"][0]["check"] == "com_page_export"
         assert report["checks"][0]["ok"] is False
+
+
+class TestPortableLauncher:
+    def test_renderer_env_overrides_used_by_probe(self, tmp_path, monkeypatch):
+        soffice = tmp_path / "soffice.exe"
+        soffice.write_bytes(b"")
+        pdftoppm = tmp_path / "pdftoppm.exe"
+        pdftoppm.write_bytes(b"")
+        monkeypatch.setenv("PPT_EXPERT_SOFFICE", str(soffice))
+        monkeypatch.setenv("PPT_EXPERT_PDFTOPPM", str(pdftoppm))
+        info = render_preview.LibreOfficeRenderer().probe()
+        assert info is not None
+        assert info["soffice"] == str(soffice)
+        assert info["pdftoppm"] == str(pdftoppm)
+
+    def test_self_contained_cmd_embeds_ps1(self):
+        root = Path(__file__).resolve().parent.parent
+        cmd_text = (root / "scripts" / "use_ppt_expert.cmd").read_text(encoding="utf-8")
+        assert "#__PPT_EXPERT_PS1_BEGIN__#" in cmd_text
+        assert "powershell" in cmd_text.lower()
+        for token in (
+            "PPT_EXPERT_ENGINE_ROOT",
+            "PPT_EXPERT_PYTHON",
+            "PPT_EXPERT_SOFFICE",
+            "PPT_EXPERT_PDFTOPPM",
+            "wheels_win64",
+            "--no-index",
+            "--target",
+            "preflight",
+            "SessionOnly",
+        ):
+            assert token in cmd_text, token

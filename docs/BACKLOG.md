@@ -28,7 +28,9 @@
 9. **compile 前置语义零副作用校验、compiler manifest 记录事实哈希/绑定规则版本**。
 10. **Gate 多证据 ref 表**：`SCENARIO_EVIDENCE_MAP` 当前每 AC 一个代表用例，可扩展为 AC → [refs] 列表。
 
-## C. 离线包免安装直用（待确认方案）
+## C. 离线包免安装直用（✅ 已实现，v7 封板后补丁）
+
+实现：`scripts/use_offline.ps1`（PowerShell 源）+ `scripts/build_use_cmd.py`（嵌入生成自包含 `scripts/use_ppt_expert.cmd`，并复制到 `dist/use_ppt_expert.cmd`）；引擎 `render_preview` 增加 `PPT_EXPERT_SOFFICE` / `PPT_EXPERT_PDFTOPPM` 覆盖变量以替代 PATH 查找；测试 `tests/test_v7_semantic_mvp.py::TestPortableLauncher`。以下为设计记录：
 
 背景：`local-ppt-expert-win-offline-0.1.0.tgz`（约 493 MB）包含 LibreOffice MSI、Poppler ZIP、Windows wheels 与插件/引擎/SKILL；`scripts/install_win_offline.ps1` 需要管理员安装 MSI、写用户 PATH、用系统 Python 建 `.venv` 并复制 SKILL，在受限环境中无法执行。需求是：**解压后一条命令，让 DSH 直接使用这套程序，不安装、不改系统环境**。
 

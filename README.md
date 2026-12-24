@@ -32,6 +32,14 @@ Windows 离线安装包（`local-ppt-expert-win-offline-0.1.0.tgz`）解压后�
 powershell -ExecutionPolicy Bypass -File .\scripts\install_win_offline.ps1
 ```
 
+**免安装直用（Windows，三文件）**：受限环境无法执行安装脚本时，将三个文件放在同一目录 —— `local-ppt-expert-full-0.1.0.tgz`（纯插件包，DSH 侧装配）、`local-ppt-expert-win-offline-0.1.0.tgz`（约 493 MB 软件包）、`use_ppt_expert.cmd`（外部命令）——然后执行：
+
+```cmd
+use_ppt_expert.cmd
+```
+
+命令一次性完成：解压软件包 → 依赖装到包内 `.deps`（`pip --no-index --find-links wheels_win64 --target`，不建全局 venv）→ 解出便携 Poppler（`renderers\poppler`）→ 复用已有 LibreOffice 或用 `msiexec /a` 解出便携版（`renderers\libreoffice`，不安装）→ 设置用户级 `PPT_EXPERT_ENGINE_ROOT` / `PPT_EXPERT_PYTHON`（可选 `PPT_EXPERT_SOFFICE` / `PPT_EXPERT_PDFTOPPM` / `PYTHONPATH=.deps`）→ 跑 `preflight` 冒烟。不装 MSI、不改 PATH、不要求管理员。可选参数：`-SessionOnly`、`-SkipSmoke`、`-PythonExe <path>`、`-PackageTar <path>`、`-ForceExtract`。用户级环境变量生效需重启 DSH。命令源码：`scripts/use_offline.ps1`（`scripts/build_use_cmd.py` 生成自包含 `scripts/use_ppt_expert.cmd`）。
+
 ### 2. 装配到 DSH Desktop
 
 在 `~/.dsh/profiles/desktop/package.json` 中添加插件依赖并加入 `dsh.profile.bundles`：
@@ -70,7 +78,7 @@ cd plugins/ppt-expert && npm pack --pack-destination ../../dist
 后续优化统一记录在 [`docs/BACKLOG.md`](docs/BACKLOG.md)。当前封板版本（v7-semantic-truth-mvp）已交付语义真源 MVP（对齐前置并入事实基座、声明式跨页绑定、版式与标题黄灯门、recheck-deck、COM 实验后端、蒸馏侧修复）；下一批重点候选：
 
 - **整篇语义理解闭环**：计划顶层新增 `deck_thesis`（全册主旨）/ `storyline_arc`（论证链），`get-slide-brief` 返回 `deck_context`（全册标题链/核心主张/四表摘要/本页事实），并增加意图对齐黄灯检查——让“模型理解整篇要表达的内容”从隐性上下文变成显式资产与可校验项。
-- **离线包免安装直用**：面向无法执行安装脚本的环境，最终交付为三个文件：**① tar = 纯插件包（约 50 MB 以内，`local-ppt-expert-full-0.1.0.tgz`）② 外部 `use_ppt_expert.cmd`（主要针对软件包：一次性解压 + 装配）③ 软件包 = 约 493 MB 离线软件包（`local-ppt-expert-win-offline-0.1.0.tgz`）**；命令不装 MSI、不改 PATH、不建全局 venv、不要求管理员，插件在 DSH 侧装配，引擎/渲染链开箱可用。
+- **离线包免安装直用**（已实现）：三文件 **插件 tar（`local-ppt-expert-full-0.1.0.tgz`）+ 外部 `use_ppt_expert.cmd` + 493 MB 软件包（`local-ppt-expert-win-offline-0.1.0.tgz`）**；`use_ppt_expert.cmd` 一次性解压 + 装配，不装 MSI、不改 PATH、不建全局 venv、不要求管理员（用法见上方“快速开始 → 免安装直用”）。
 - 其他延期项：COM 后端真机 E2E、`confirm-template` 机器侧消费 mode 复核清单、recheck 语义读回、Gate 多证据表等，详见 backlog。
 
 ## 测试与门禁验证
