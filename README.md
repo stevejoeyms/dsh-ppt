@@ -65,6 +65,14 @@ cd plugins/ppt-expert && npm pack --pack-destination ../../dist
 
 > 注：若独立安装 `.tgz` 到外部目录，请设置环境变量 `PPT_EXPERT_ENGINE_ROOT=/path/to/dsh-ppt` 指向引擎根目录。
 
+## 路线图与 Backlog
+
+后续优化统一记录在 [`docs/BACKLOG.md`](docs/BACKLOG.md)。当前封板版本（v7-semantic-truth-mvp）已交付语义真源 MVP（对齐前置并入事实基座、声明式跨页绑定、版式与标题黄灯门、recheck-deck、COM 实验后端、蒸馏侧修复）；下一批重点候选：
+
+- **整篇语义理解闭环**：计划顶层新增 `deck_thesis`（全册主旨）/ `storyline_arc`（论证链），`get-slide-brief` 返回 `deck_context`（全册标题链/核心主张/四表摘要/本页事实），并增加意图对齐黄灯检查——让“模型理解整篇要表达的内容”从隐性上下文变成显式资产与可校验项。
+- **离线包免安装直用**：面向无法执行安装脚本的环境，提供会话级一条命令直接使用解压后的离线包（不装 MSI、不改 PATH、不要求管理员）。
+- 其他延期项：COM 后端真机 E2E、`confirm-template` 机器侧消费 mode 复核清单、recheck 语义读回、Gate 多证据表等，详见 backlog。
+
 ## 测试与门禁验证
 
 ```bash
