@@ -37,7 +37,7 @@
 - Poppler/LibreOffice 均可按绝对路径使用（无需写入 PATH）；
 - wheels 可用 `pip install --no-index --find-links wheels_win64 --target <dir>` 落入本地目录而非系统环境。
 
-**交付形态（已确认）**：**命令脚本放在外部**（与两个包同级目录，不塞进包里）。外部 `.cmd`（如 `use_ppt_expert.cmd`）一条命令一次性完成：解压 + 后续全部动作（依赖/渲染器复用、会话级环境变量、插件接线、SKILL 就位、`preflight` 冒烟），全程不安装（不装 MSI、不改 PATH、不建全局 venv、不要求管理员）。最终交付物为**三个文件**：① **tar** = PPT 生成 DSH 插件包（对应 `dist/local-ppt-expert-full-0.1.0.tgz`）② **cmd** = 外部一条命令 ③ **软件包** = 约 493 MB 的离线软件包（对应 `dist/local-ppt-expert-win-offline-0.1.0.tgz`，含渲染器/wheels/离线依赖）；默认只影响当前会话/当前进程环境，持久化须显式 `--persist`。README 只需给出这一条命令。
+**交付形态（已确认）**：**命令脚本放在外部**（与两个包同级目录，不塞进包里）。外部 `.cmd`（如 `use_ppt_expert.cmd`）一条命令一次性完成：解压 + 后续全部动作（依赖/渲染器复用、会话级环境变量、插件接线、SKILL 就位、`preflight` 冒烟），全程不安装（不装 MSI、不改 PATH、不建全局 venv、不要求管理员）。最终交付物为**三个文件**：① **tar** = 纯插件包（嵌套少量小资源，约 50 MB 以内，对应 `dist/local-ppt-expert-full-0.1.0.tgz`）② **cmd** = 外部一条命令，**主要针对 500M 软件包**：一次性完成软件包解压 + 装配（依赖/渲染器复用、会话级环境变量、`preflight` 冒烟），不处理系统安装；③ **软件包** = 约 493 MB 离线软件包（对应 `dist/local-ppt-expert-win-offline-0.1.0.tgz`，含渲染器/wheels/离线依赖）；默认只影响当前会话/当前进程环境，持久化须显式 `--persist`。插件 tar 在 DSH 侧装配/导入。README 只需给出这一条命令。
 
 候选方案：新增会话级免安装启动脚本（如 `scripts/use_offline.ps1`，由外部 `.cmd` 调用）：
 1. 定位解压后的 package 根目录（`PackageRoot`）；
