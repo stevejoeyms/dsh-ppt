@@ -280,6 +280,24 @@ def compose_contract(
         "rule_pack": rule_pack,
     }
 
+    # AC-54/AC-55 projection: template-declared layout thresholds and preset L2
+    # title/layout rule overrides must be reachable from the frozen contract.
+    layout_checks: dict[str, Any] = {}
+    dspec_path = tdir / "design_spec.json"
+    if dspec_path.is_file():
+        try:
+            dspec_doc = json.loads(dspec_path.read_text(encoding="utf-8"))
+            if isinstance(dspec_doc.get("layout_checks"), dict):
+                layout_checks.update(dspec_doc["layout_checks"])
+        except Exception:
+            pass
+    title_style_rules: dict[str, Any] = {}
+    profile_doc = preset.get("profile") or {}
+    if isinstance(profile_doc.get("layout_checks"), dict):
+        layout_checks.update(profile_doc["layout_checks"])
+    if isinstance(profile_doc.get("title_style_rules"), dict):
+        title_style_rules.update(profile_doc["title_style_rules"])
+
     contract_body = {
         "schema_version": "1.0",
         "template_alias": template_alias,
@@ -294,6 +312,8 @@ def compose_contract(
         "l1_locks": preset["l1_locks"],
         "profile": preset["profile"],
         "rule_pack": rule_pack,
+        "layout_checks": layout_checks,
+        "title_style_rules": title_style_rules,
         "patterns": preset["patterns"],
         "charts": preset["charts"],
         "review_rules": rules_bundle["review_rules"],

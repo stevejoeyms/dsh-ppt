@@ -27,7 +27,7 @@ except ImportError:  # pragma: no cover - POSIX
 from .contracts import compose_contract
 from .distill_tracks import assert_editable_variant
 from .errors import EngineError
-from .facts import get_fact_base_status, verify_plan_facts
+from .facts import check_banned_wording, get_fact_base_status, verify_plan_facts
 from .run_state import (
     _ID_RE,
     _validate_id,
@@ -682,6 +682,92 @@ def init_run(
     return {"ok": True, "run_id": run_id, "run_dir": str(rdir), "run_schema": run_schema, "fact_gate": fact_gate, **v6_state_extra, **fc}
 
 
+_TITLE_ABSTRACT_SUFFIXES = ("机制", "范围", "类型", "变化", "思路", "边界", "分工", "问题", "流程")
+_TITLE_ACTION_WORDS = (
+    "提升", "优化", "构建", "打造", "推动", "落地", "实现", "支撑", "保障",
+    "强化", "深化", "聚焦", "重构", "升级", "打通", "沉淀", "对齐", "验证",
+    "评估", "设计", "压缩", "降低", "扩大", "统一", "拆分", "整合", "迁移",
+)
+_TITLE_RULES_VERSION = "v7.0"
+
+
+def _title_style_warnings(
+    plan_doc: dict[str, Any], overrides: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    """5-rule deck title statistics (yellow gate at confirm-plan). Thresholds overridable via preset L2 profile."""
+    ov = overrides if isinstance(overrides, dict) else {}
+    titles = [
+        (str(s.get("slide_id") or ""), str(s.get("title") or "").strip())
+        for s in plan_doc.get("slides", [])
+        if isinstance(s, dict)
+    ]
+    titles = [(sid, t) for sid, t in titles if t]
+    n = len(titles)
+    if n < int(ov.get("min_slides", 3)):
+        return []
+
+    max_chars = int(ov.get("short_title_max_chars", 9))
+    max_ratio = float(ov.get("ratio_threshold", 1.0 / 3.0))
+    max_questions = int(ov.get("max_question_titles", 2))
+    warnings: list[dict[str, Any]] = []
+
+    short = [sid for sid, t in titles if len(t) <= max_chars]
+    if len(short) / n >= max_ratio:
+        warnings.append(
+            {
+                "warning_id": "TITLE_STYLE_SHORT_RATIO",
+                "message": f"{len(short)}/{n} titles are <= {max_chars} chars (ratio threshold {max_ratio:.2f}).",
+                "slide_ids": short,
+            }
+        )
+
+    split = [
+        sid
+        for sid, t in titles
+        if len([p for p in t.replace(",", "，").split("，") if p.strip()]) == 2
+    ]
+    if len(split) / n > max_ratio:
+        warnings.append(
+            {
+                "warning_id": "TITLE_STYLE_SPLIT_RATIO",
+                "message": f"{len(split)}/{n} titles use the 'A，B' two-part pattern (must be <= {max_ratio:.2f}).",
+                "slide_ids": split,
+            }
+        )
+
+    questions = [sid for sid, t in titles if t.endswith(("？", "?"))]
+    if len(questions) >= max_questions:
+        warnings.append(
+            {
+                "warning_id": "TITLE_STYLE_QUESTION_COUNT",
+                "message": f"{len(questions)} question-style titles (max {max_questions - 1}).",
+                "slide_ids": questions,
+            }
+        )
+
+    abstract = [sid for sid, t in titles if t.endswith(_TITLE_ABSTRACT_SUFFIXES)]
+    if abstract:
+        warnings.append(
+            {
+                "warning_id": "TITLE_STYLE_ABSTRACT_SUFFIX",
+                "message": f"{len(abstract)} title(s) end with an abstract noun suffix ({'/'.join(_TITLE_ABSTRACT_SUFFIXES)}).",
+                "slide_ids": abstract,
+            }
+        )
+
+    no_action = [sid for sid, t in titles if not any(w in t for w in _TITLE_ACTION_WORDS)]
+    if len(no_action) / n >= max_ratio:
+        warnings.append(
+            {
+                "warning_id": "TITLE_STYLE_NO_ACTION",
+                "message": f"{len(no_action)}/{n} titles contain no action verb (ratio threshold {max_ratio:.2f}).",
+                "slide_ids": no_action,
+            }
+        )
+
+    return warnings
+
+
 def save_plan(
     workspace_root: str | Path,
     run_id: str,
@@ -704,6 +790,7 @@ def save_plan(
             return cached
 
         slides = validate_plan_schema(plan_data)
+        check_banned_wording(rdir, plan_data)
         final_plan_data = _validate_and_enrich_v6_plan(plan_data, tdir, contract) if tdir is not None else plan_data
 
         plan_doc = {
@@ -726,6 +813,7 @@ def confirm_plan(
     workspace_root: str | Path,
     run_id: str,
     caller_op_id: str | None = None,
+    ack_title_style: list[str] | None = None,
 ) -> dict[str, Any]:
     rdir = run_dir_for(workspace_root, run_id)
     with run_lock(rdir):
@@ -746,6 +834,46 @@ def confirm_plan(
         if plan_doc.get("contract_sha256") != state.get("contract_sha256"):
             raise EngineError("CONTRACT_DRIFT", "storyline_plan.json contract_sha256 does not match run contract.")
         fact_info = verify_plan_facts(rdir, plan_doc, run_state=state)
+        check_banned_wording(rdir, plan_doc)
+
+        title_overrides = None
+        if isinstance(contract, dict):
+            title_overrides = contract.get("title_style_rules") or (
+                contract.get("contract") or {}
+            ).get("title_style_rules")
+        title_warnings = _title_style_warnings(plan_doc, title_overrides)
+        acked = sorted({a.strip() for a in (ack_title_style or []) if a.strip()})
+        warning_ids = {w["warning_id"] for w in title_warnings}
+        unknown_ack = [a for a in acked if a not in warning_ids]
+        if unknown_ack:
+            raise EngineError(
+                "TITLE_STYLE_UNACKED",
+                f"Unknown --ack-title-style warning id(s): {unknown_ack}; current warnings: {sorted(warning_ids)}.",
+                {"unknown_ack_ids": unknown_ack, "title_style_warnings": title_warnings},
+            )
+        unacked = sorted(warning_ids - set(acked))
+        if unacked:
+            raise EngineError(
+                "TITLE_STYLE_UNACKED",
+                f"{len(unacked)} title style warning(s) require explicit ack via --ack-title-style: {unacked}.",
+                {"title_style_warnings": title_warnings, "required_ack_ids": unacked},
+            )
+        title_block = (
+            {
+                "rules_version": _TITLE_RULES_VERSION,
+                "warnings": title_warnings,
+                "acked": acked,
+            }
+            if title_warnings
+            else None
+        )
+        title_changed = False
+        if title_block is not None and plan_doc.get("title_style") != title_block:
+            plan_doc["title_style"] = title_block
+            title_changed = True
+        elif title_block is None and "title_style" in plan_doc:
+            del plan_doc["title_style"]
+            title_changed = True
         plan_sha = canonical_plan_sha256(plan_doc)
 
         payload = {
@@ -759,8 +887,9 @@ def confirm_plan(
         if cached is not None:
             return cached
 
-        if not plan_doc.get("confirmed_at"):
-            plan_doc["confirmed_at"] = _utc_now()
+        if not plan_doc.get("confirmed_at") or title_changed:
+            if not plan_doc.get("confirmed_at"):
+                plan_doc["confirmed_at"] = _utc_now()
             atomic_write_json(plan_path, plan_doc)
 
         state["stage"] = "confirmed"
@@ -773,6 +902,11 @@ def confirm_plan(
             "confirmed_at": plan_doc["confirmed_at"],
             "confirmed_plan_sha256": plan_sha,
             "slide_count": len(plan_doc.get("slides", [])),
+            **(
+                {"title_style_warnings": title_warnings, "acked_title_style": acked}
+                if title_warnings
+                else {}
+            ),
             **({"confirmed_fact_base_sha256": fact_info["fact_base_sha256"]} if fact_info is not None else {}),
         }
         _record_idempotency(state, "confirm-plan", caller_op_id, payload, result)

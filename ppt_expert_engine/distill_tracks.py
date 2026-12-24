@@ -14,21 +14,10 @@ _RASTER_DOMINANT_CARRIERS = frozenset({"image"})
 _REVIEWABLE_STRUCTURE_RISKS = frozenset({"complex_group"})
 
 
-def _classify_variant_track(
-    variant: dict[str, Any],
+def _natural_track(
     mode_features: dict[str, Any],
     checklist_entry: dict[str, Any],
 ) -> tuple[str, str]:
-    """Return (track, reason) for a variant: 'A' (editable) or 'B' (reference_only).
-
-    Track B is reserved for genuinely uneditable carriers (raster-dominant pages,
-    3D charts, SmartArt, uneditable vectors). Connector/group-heavy native DrawingML
-    diagrams are structurally abstractable and stay Track A candidates.
-    """
-    if variant.get("force_track") in ("A", "B"):
-        t = str(variant["force_track"])
-        return t, "explicit_override"
-
     carrier = str(mode_features.get("primary_visual_carrier", "text_blocks"))
     subtype = str(mode_features.get("chart_or_table_subtype", "none")).lower()
     risks = set(checklist_entry.get("risk_flags", []))
@@ -44,6 +33,67 @@ def _classify_variant_track(
         return "A", f"native_diagram_editable{note}"
 
     return "A", "native_editable_shell"
+
+
+def _classify_variant_track(
+    variant: dict[str, Any],
+    mode_features: dict[str, Any],
+    checklist_entry: dict[str, Any],
+) -> tuple[str, str]:
+    """Return (track, reason) for a variant: 'A' (editable) or 'B' (reference_only).
+
+    Track B is reserved for genuinely uneditable carriers (raster-dominant pages,
+    3D charts, SmartArt, uneditable vectors). Connector/group-heavy native DrawingML
+    diagrams are structurally abstractable and stay Track A candidates.
+    force_track='B' (safe direction) is always honored; force_track='A' can NEVER
+    override a B-class condition (uneditable carriers/risks win over human forcing).
+    """
+    natural_track, natural_reason = _natural_track(mode_features, checklist_entry)
+    force = variant.get("force_track")
+    if force == "B":
+        return "B", "explicit_override"
+    if force == "A":
+        if natural_track == "B":
+            return "B", f"force_track_A_blocked:{natural_reason}"
+        return "A", "explicit_override"
+    return natural_track, natural_reason
+
+
+_UNEDITABLE_XML_MARKERS = (
+    "schemas.openxmlformats.org/drawingml/2006/diagram",  # SmartArt
+    "oleobject",
+    "bar3dchart",
+    "pie3dchart",
+    "line3dchart",
+    "area3dchart",
+    "surface3dchart",
+)
+
+
+def _shape_level_editable(pptx_path: Path | str | None, slide_number: int) -> bool | None:
+    """Probe one slide for uneditable constructs (SmartArt/OLE/3D charts).
+
+    Returns True/False on a decisive probe, None when verification is impossible
+    (missing backing, unparsable archive, slide out of range) so callers can
+    honestly record 'shape_level_unverified' instead of claiming verification.
+    """
+    if not pptx_path:
+        return None
+    try:
+        from lxml import etree
+        from pptx import Presentation
+
+        prs = Presentation(str(pptx_path))
+        idx = int(slide_number) - 1
+        if idx < 0 or idx >= len(prs.slides):
+            return None
+        slide_xml = etree.tostring(prs.slides[idx]._element, encoding="unicode").lower()
+    except Exception:
+        return None
+    for marker in _UNEDITABLE_XML_MARKERS:
+        if marker in slide_xml:
+            return False
+    return True
 
 
 def materialize_variants(
@@ -76,7 +126,13 @@ def materialize_variants(
     track_a_count = 0
     track_b_count = 0
 
-    for variant in s2_catalog.get("selected_variants", []):
+    backing_pptx: str | None = None
+    for cand in (sanitized_pptx, clean_template_path):
+        if cand and Path(cand).is_file():
+            backing_pptx = str(cand)
+            break
+
+    for pos, variant in enumerate(s2_catalog.get("selected_variants", [])):
         vid = str(variant["variant_id"])
         eid = str(variant["expression_id"])
         mode = modes_by_id.get(eid, {})
@@ -85,6 +141,16 @@ def materialize_variants(
 
         track, reason = _classify_variant_track(variant, features, c_entry)
         svg_path = svg_by_variant.get(vid, "")
+
+        if track == "A":
+            probe = _shape_level_editable(backing_pptx, pos + 1)
+            if probe is False:
+                track = "B"
+                reason = f"shape_level_uneditable:{reason}"
+            elif probe is True:
+                reason = f"{reason}+shape_level_verified"
+            else:
+                reason = f"{reason}+shape_level_unverified"
 
         if track == "A":
             if sanitized_assets and not has_editable_backing and not svg_path:

@@ -560,6 +560,8 @@ def confirm_v6_template(
         required_codes = list(gate.get("required_ack_codes") or [])
         for w in (report.get("warnings") or []):
             if isinstance(w, dict) and str(w.get("code") or "").strip():
+                if str(w.get("severity") or "warning").lower() == "info":
+                    continue
                 required_codes.append(str(w["code"]).strip())
         required_codes = sorted(set(required_codes))
 

@@ -6,6 +6,7 @@ import json
 import math
 import re
 import tempfile
+import unicodedata
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -300,6 +301,328 @@ def _check_carrier_degradation(
         )
 
 
+_LAYOUT_DEFAULT_VERTICAL_VOID_PX = 150.0
+_STRUCTURED_CARRIERS = {"timeline", "swimlane", "matrix", "table"}
+
+
+def _is_blocking(finding: dict[str, Any]) -> bool:
+    return str(finding.get("severity") or "error").lower() != "warning"
+
+
+def _norm_binding_value(text: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", str(text)).lower().split())
+
+
+def _fact_canonical_values(fact: dict[str, Any]) -> set[str]:
+    """Per-kind canonical value set for declarative binding comparison."""
+    kind = str(fact.get("kind") or "").strip()
+    vals: set[str] = set()
+    for w in fact.get("allowed_wording") or []:
+        if isinstance(w, str) and w.strip():
+            vals.add(_norm_binding_value(w))
+    if kind == "entity":
+        for k in ("term", "refers_to"):
+            if isinstance(fact.get(k), str) and fact[k].strip():
+                vals.add(_norm_binding_value(fact[k]))
+    elif kind == "timing":
+        for k in ("system", "trigger", "artifact", "where", "channel"):
+            if isinstance(fact.get(k), str) and fact[k].strip():
+                vals.add(_norm_binding_value(fact[k]))
+    elif kind in {"quantitative", "threshold"}:
+        v = fact.get("value")
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            s = str(int(v)) if float(v).is_integer() else str(v)
+            vals.add(s)
+            unit = _norm_binding_value(fact.get("unit") or "")
+            if unit:
+                vals.add(f"{s}{unit}")
+                vals.add(f"{s} {unit}")
+    else:
+        for k in ("statement", "claim", "value"):
+            if isinstance(fact.get(k), str) and fact[k].strip():
+                vals.add(_norm_binding_value(fact[k]))
+    return vals
+
+
+_FACT_KIND_FIELDS: dict[str, set[str]] = {
+    "entity": {"term", "refers_to", "entity_kind"},
+    "timing": {"system", "trigger", "artifact", "where", "channel"},
+    "quantitative": {"value", "unit", "period", "comparator"},
+    "threshold": {"value", "unit", "period", "comparator"},
+    "qualitative": {"statement", "claim", "value"},
+}
+
+
+def _fact_known_fields(fact: dict[str, Any]) -> set[str]:
+    return _FACT_KIND_FIELDS.get(str(fact.get("kind") or "").strip(), set())
+
+
+def _rdir_for_svg(svg_path: Path) -> Path | None:
+    if svg_path.name == "slide.svg" and svg_path.parent.parent.name == "pages":
+        return svg_path.parent.parent.parent
+    if svg_path.parent.name == "svg_output" and (
+        svg_path.parent.parent.name == "staging"
+        or svg_path.parent.parent.name.startswith(".build_staging.")
+    ):
+        return svg_path.parent.parent.parent
+    return None
+
+
+def _load_fact_base_for_rdir(
+    rdir: Path, cache: dict[Path, dict[str, Any] | None]
+) -> dict[str, Any] | None:
+    if rdir in cache:
+        return cache[rdir]
+    doc: dict[str, Any] | None = None
+    fb = rdir / "fact_base.json"
+    if fb.is_file():
+        try:
+            loaded = json.loads(fb.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                doc = loaded
+        except Exception:
+            doc = None
+    cache[rdir] = doc
+    return doc
+
+
+def _collect_fact_bindings(
+    root: Any,
+    page_id: str,
+    svg_path: Path,
+    fact_cache: dict[Path, dict[str, Any] | None],
+    findings: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], bool]:
+    """Collect data-fact-id/value/field bindings; check refs and per-page value consistency."""
+    rdir = _rdir_for_svg(svg_path)
+    if rdir is None:
+        return [], False
+    fact_doc = _load_fact_base_for_rdir(rdir, fact_cache)
+    if fact_doc is None:
+        return [], False
+    facts_by_id = {
+        str(f.get("fact_id") or "").strip(): f
+        for f in fact_doc.get("facts", [])
+        if isinstance(f, dict) and f.get("fact_id")
+    }
+    bindings: list[dict[str, Any]] = []
+    for elem in root.iter():
+        fid_raw = elem.attrib.get("data-fact-id")
+        if not fid_raw or not fid_raw.strip():
+            continue
+        fid = fid_raw.strip()
+        val = elem.attrib.get("data-fact-value")
+        field = (elem.attrib.get("data-fact-field") or "").strip() or None
+        fact = facts_by_id.get(fid)
+        if fact is None:
+            findings.append(
+                {
+                    "page_id": page_id,
+                    "rule_id": "UNKNOWN_FACT_REF",
+                    "message": f"data-fact-id='{fid}' does not exist in the confirmed fact_base.",
+                }
+            )
+            continue
+        if field and field not in _fact_known_fields(fact):
+            findings.append(
+                {
+                    "page_id": page_id,
+                    "rule_id": "UNKNOWN_FACT_FIELD",
+                    "message": (
+                        f"data-fact-field='{field}' is not a known field of fact '{fid}' "
+                        f"(kind={fact.get('kind')}); field-scoped comparison disabled."
+                    ),
+                }
+            )
+            field = None
+        canonical: set[str] | None = None
+        if field and isinstance(fact.get(field), str) and fact[field].strip():
+            canonical = {_norm_binding_value(fact[field])}
+        if canonical is None:
+            canonical = _fact_canonical_values(fact)
+        vis_text = " ".join("".join(elem.itertext()).split())
+        effective_val = val
+        if val is not None:
+            if canonical and _norm_binding_value(val) not in canonical:
+                findings.append(
+                    {
+                        "page_id": page_id,
+                        "rule_id": "FACT_BINDING_CONFLICT",
+                        "message": (
+                            f"data-fact-value={val!r} for fact '{fid}'"
+                            + (f" field '{field}'" if field else "")
+                            + " does not match fact_base canonical value/allowed_wording."
+                        ),
+                    }
+                )
+            elif vis_text:
+                nv, nt = _norm_binding_value(val), _norm_binding_value(vis_text)
+                if nv not in nt and nt not in nv:
+                    findings.append(
+                        {
+                            "page_id": page_id,
+                            "rule_id": "FACT_BINDING_TEXT_MISMATCH",
+                            "message": (
+                                f"Visible text {vis_text!r} on page contradicts bound "
+                                f"data-fact-value={val!r} for fact '{fid}'."
+                            ),
+                        }
+                    )
+        else:
+            if vis_text:
+                if canonical and _norm_binding_value(vis_text) not in canonical:
+                    findings.append(
+                        {
+                            "page_id": page_id,
+                            "rule_id": "FACT_BINDING_CONFLICT",
+                            "message": (
+                                f"Visible text {vis_text!r} bound to fact '{fid}'"
+                                + (f" field '{field}'" if field else "")
+                                + " does not match fact_base canonical value/allowed_wording."
+                            ),
+                        }
+                    )
+                else:
+                    effective_val = vis_text
+            else:
+                findings.append(
+                    {
+                        "page_id": page_id,
+                        "rule_id": "FACT_BINDING_MISSING_VALUE",
+                        "message": (
+                            f"Binding for fact '{fid}' carries neither data-fact-value "
+                            "nor visible text; nothing verifiable was declared."
+                        ),
+                    }
+                )
+        bindings.append({"page_id": page_id, "fact_id": fid, "field": field, "value": effective_val})
+    return bindings, True
+
+
+def _extract_title_text(root: Any) -> str:
+    for elem in root.iter():
+        eid = str(elem.attrib.get("id") or "")
+        if eid in {"zone_title_band", "title_band", "title"}:
+            txt = " ".join("".join(elem.itertext()).split())
+            if txt:
+                return txt
+    return ""
+
+
+def _lint_page_layout(
+    root: Any,
+    page_id: str,
+    layout_checks: dict[str, Any],
+    findings: list[dict[str, Any]],
+) -> None:
+    """Rule family B (yellow, non-blocking): vertical void, orphan conclusion line, sibling style drift."""
+    void_threshold = float(layout_checks.get("vertical_void_px", _LAYOUT_DEFAULT_VERTICAL_VOID_PX))
+    threshold_source = "contract" if "vertical_void_px" in layout_checks else "default"
+
+    intervals: list[tuple[float, float]] = []
+    for elem in root.iter():
+        tag = elem.tag.split("}")[-1].lower()
+        if tag in {"text", "tspan"}:
+            if not "".join(elem.itertext()).strip():
+                continue
+            y = _parse_px(elem.attrib.get("y"), None)
+            if y is None:
+                continue
+            intervals.append((y - 14.0, y + 4.0))
+        elif tag in {"rect", "image"}:
+            y = _parse_px(elem.attrib.get("y"), None)
+            h = _parse_px(elem.attrib.get("height"), None)
+            if y is None or h is None or h <= 0:
+                continue
+            intervals.append((y, y + h))
+
+    max_gap = 0.0
+    if len(intervals) >= 2:
+        intervals.sort()
+        merged: list[list[float]] = []
+        for a, b in intervals:
+            if merged and a <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        for prev, cur in zip(merged, merged[1:]):
+            max_gap = max(max_gap, cur[0] - prev[1])
+    if max_gap > void_threshold:
+        findings.append(
+            {
+                "page_id": page_id,
+                "rule_id": "LAYOUT_VERTICAL_VOID",
+                "severity": "warning",
+                "message": f"Content band vertical void {max_gap:.0f}px exceeds threshold {void_threshold:.0f}px.",
+                "threshold": void_threshold,
+                "threshold_source": threshold_source,
+            }
+        )
+
+    for elem in root.iter():
+        role = str(elem.attrib.get("data-role") or "")
+        eid = str(elem.attrib.get("id") or "")
+        if "conclusion" not in role and "conclusion" not in eid:
+            continue
+        tag = elem.tag.split("}")[-1].lower()
+        if tag not in {"rect", "line", "path"}:
+            continue
+        y = _parse_px(elem.attrib.get("y"), 0.0) or 0.0
+        h = _parse_px(elem.attrib.get("height"), 0.0) or 0.0
+        band_lo, band_hi = y - 4.0, y + h + 4.0
+        has_text = False
+        for t in root.iter():
+            if t.tag.split("}")[-1].lower() not in {"text", "tspan"}:
+                continue
+            if not "".join(t.itertext()).strip():
+                continue
+            ty = _parse_px(t.attrib.get("y"), None)
+            if ty is not None and band_lo <= ty <= band_hi:
+                has_text = True
+                break
+        if not has_text:
+            findings.append(
+                {
+                    "page_id": page_id,
+                    "rule_id": "LAYOUT_ORPHAN_CONCLUSION_LINE",
+                    "severity": "warning",
+                    "message": f"Conclusion line element '{eid or role}' has no conclusion text within its band.",
+                    "threshold_source": threshold_source,
+                }
+            )
+
+    for parent in root.iter():
+        rects = [c for c in parent if c.tag.split("}")[-1].lower() == "rect"]
+        if len(rects) < 3:
+            continue
+        size_groups: dict[tuple[int, int], list[Any]] = {}
+        for r in rects:
+            w = _parse_px(r.attrib.get("width"), 0.0) or 0.0
+            h = _parse_px(r.attrib.get("height"), 0.0) or 0.0
+            size_groups.setdefault((round(w / 2.0), round(h / 2.0)), []).append(r)
+        for _, group in size_groups.items():
+            if len(group) < 3:
+                continue
+            fills = {
+                str(r.attrib.get("fill") or "").strip().lower()
+                for r in group
+                if str(r.attrib.get("fill") or "").strip().lower() not in {"", "none"}
+            }
+            if len(fills) >= 2:
+                findings.append(
+                    {
+                        "page_id": page_id,
+                        "rule_id": "LAYOUT_SIBLING_STYLE_DRIFT",
+                        "severity": "warning",
+                        "message": (
+                            f"{len(group)} same-size sibling rects use {len(fills)} distinct fill families: "
+                            f"{sorted(fills)[:4]}."
+                        ),
+                        "threshold_source": threshold_source,
+                    }
+                )
+
+
 def lint_pre_svgs(
     svg_paths: list[Path],
     contract: dict[str, Any],
@@ -312,6 +635,10 @@ def lint_pre_svgs(
     findings: list[dict[str, Any]] = []
     carriers_diagnostic: dict[str, Any] = {}
     plan_cache: dict[Path, dict[str, str]] = {}
+    fact_cache: dict[Path, dict[str, Any] | None] = {}
+    all_bindings: list[dict[str, Any]] = []
+    titles_by_page: dict[str, str] = {}
+    layout_checks = contract.get("layout_checks") or {}
     zones_6 = contract.get("zones_6", {})
     zone_id_map = {
         "zone_nav_bar": "nav_bar",
@@ -339,12 +666,27 @@ def lint_pre_svgs(
 
         # 1. Validated <filter> allowlist & forbidden <mask>
         _validate_svg_filters(root, page_id, findings)
-        _check_carrier_degradation(
-            root,
-            page_id,
-            _load_slide_visual_carrier(svg_path, page_id, plan_cache),
-            findings,
+        carrier = _load_slide_visual_carrier(svg_path, page_id, plan_cache)
+        _check_carrier_degradation(root, page_id, carrier, findings)
+
+        # V7: declarative semantic bindings + layout integrity (yellow family)
+        page_bindings, has_fact_base = _collect_fact_bindings(
+            root, page_id, svg_path, fact_cache, findings
         )
+        all_bindings.extend(page_bindings)
+        if has_fact_base and not page_bindings and carrier in _STRUCTURED_CARRIERS:
+            findings.append(
+                {
+                    "page_id": page_id,
+                    "rule_id": "UNBOUND_STRUCTURED_PAGE",
+                    "severity": "warning",
+                    "message": f"Structured page (visual_carrier='{carrier}') declares zero data-fact-id bindings.",
+                }
+            )
+        _lint_page_layout(root, page_id, layout_checks, findings)
+        title_text = _extract_title_text(root)
+        if title_text:
+            titles_by_page[page_id] = title_text
 
         seen_zones: set[str] = set()
         for elem in root.iter():
@@ -632,10 +974,50 @@ def lint_pre_svgs(
                         }
                     )
 
+    # V7 deck-scope checks: cross-page binding consistency and duplicate titles
+    grouped_bindings: dict[tuple[str, str | None], list[tuple[str, str]]] = {}
+    for b in all_bindings:
+        if b["value"] is None:
+            continue
+        grouped_bindings.setdefault((b["fact_id"], b["field"]), []).append(
+            (b["page_id"], _norm_binding_value(b["value"]))
+        )
+    for (fid, field), entries in sorted(grouped_bindings.items()):
+        distinct = {v for _, v in entries}
+        if len(distinct) > 1:
+            detail = ", ".join(f"{p}={v!r}" for p, v in entries)
+            findings.append(
+                {
+                    "page_id": "deck",
+                    "rule_id": "FACT_BINDING_CONFLICT",
+                    "message": (
+                        f"Fact '{fid}'"
+                        + (f" field '{field}'" if field else "")
+                        + f" bound with conflicting values across pages: {detail}."
+                    ),
+                }
+            )
+
+    titles_grouped: dict[str, list[str]] = {}
+    for pid, txt in titles_by_page.items():
+        titles_grouped.setdefault(_norm_binding_value(txt), []).append(pid)
+    for _, pids in sorted(titles_grouped.items()):
+        if len(pids) > 1:
+            findings.append(
+                {
+                    "page_id": "deck",
+                    "rule_id": "LAYOUT_DUPLICATE_TITLE",
+                    "severity": "warning",
+                    "message": f"Identical page title across pages: {', '.join(sorted(pids))}.",
+                }
+            )
+
+    blocking = [f for f in findings if _is_blocking(f)]
     return {
-        "ok": len(findings) == 0,
+        "ok": len(blocking) == 0,
         "stage": "pre",
         "findings": findings,
+        "blocking_count": len(blocking),
         "carriers_diagnostic": carriers_diagnostic,
     }
 
@@ -929,7 +1311,8 @@ def run_qa_gate(
                 post_res["ok"] = False
 
         all_findings = pre_res["findings"] + post_res["findings"]
-        status = "PASS" if len(all_findings) == 0 else "BLOCK"
+        blocking_findings = [f for f in all_findings if _is_blocking(f)]
+        status = "PASS" if len(blocking_findings) == 0 else "BLOCK"
         report = {
             "schema_version": "1.0",
             "run_id": run_id,
@@ -943,6 +1326,7 @@ def run_qa_gate(
             "post_gate": post_res,
             "carriers_diagnostic": pre_res.get("carriers_diagnostic", {}),
             "findings": all_findings,
+            "blocking_count": len(blocking_findings),
         }
         if commit:
             atomic_write_json(rdir / "qa_report.json", report)
@@ -950,5 +1334,5 @@ def run_qa_gate(
             state["qa_passed"] = status == "PASS"
             save_run_state(rdir, state)
         if status != "PASS":
-            raise EngineError("QA_GATE_BLOCKED", f"QA gate blocked with {len(all_findings)} finding(s).", report)
+            raise EngineError("QA_GATE_BLOCKED", f"QA gate blocked with {len(blocking_findings)} blocking finding(s).", report)
         return {"ok": True, **report}

@@ -256,7 +256,7 @@ def build_parser() -> argparse.ArgumentParser:
     ct.add_argument("--revision", default=None, help="V6 candidate revision (e.g. r_001)")
     ct.add_argument("--base-revision", default=None, help="Expected active base revision for concurrency guard")
     ct.add_argument("--force", action="store_true", help="Force promotion over existing active revision")
-    ct.add_argument("--ack", "--ack-codes", dest="ack_codes", nargs="+", default=None, help="Acknowledged warning/degradation codes")
+    ct.add_argument("--ack", "--ack-codes", dest="ack_codes", nargs="*", default=None, help="Acknowledged warning/degradation codes")
     ct.add_argument("--reviewer", default=None, help="Optional reviewer identifier")
 
     dth = sub.add_parser("derive-theme", help="Derive a new theme on a confirmed V6 template skeleton (THEME_T1~T2)")
@@ -268,7 +268,7 @@ def build_parser() -> argparse.ArgumentParser:
     cth.add_argument("--alias", required=True, help="Template alias")
     cth.add_argument("--theme-name", required=True, help="Derived theme name")
     cth.add_argument("--review-token", required=True, help="Review token from theme_preview.png")
-    cth.add_argument("--ack", "--ack-codes", dest="ack_codes", nargs="+", default=None, help="Optional ack codes")
+    cth.add_argument("--ack", "--ack-codes", dest="ack_codes", nargs="*", default=None, help="Optional ack codes")
     cth.add_argument("--reviewer", default="human", help="Optional reviewer identifier")
 
     rj = sub.add_parser("reject-template", help="Reject a distilled template after reviewing template_health.png")
@@ -317,6 +317,16 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("--workspace", required=True)
     cp.add_argument("--run-id", required=True)
     cp.add_argument("--op-id", default=None)
+    cp.add_argument(
+        "--ack-title-style",
+        default=None,
+        help="Comma-separated title style warning ids to acknowledge (yellow gate)",
+    )
+
+    rcd = sub.add_parser("recheck-deck", help="Read-only recheck of a human-edited PPTX")
+    rcd.add_argument("--workspace", required=True)
+    rcd.add_argument("--run-id", required=True)
+    rcd.add_argument("--pptx", required=True, help="Path to the edited .pptx (workspace-contained)")
 
     cs = sub.add_parser("compile-slide", help="Stage a slide SVG into pages/<slide_id>/")
     cs.add_argument("--workspace", required=True)
@@ -610,7 +620,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = save_plan(ws, args.run_id, plan_obj, caller_op_id=args.op_id)
         elif args.command == "confirm-plan":
             ws = _resolve_workspace(args.workspace, host_ws)
-            res = confirm_plan(ws, args.run_id, caller_op_id=args.op_id)
+            ack_ids = [t.strip() for t in (args.ack_title_style or "").split(",") if t.strip()]
+            res = confirm_plan(
+                ws, args.run_id, caller_op_id=args.op_id, ack_title_style=ack_ids or None
+            )
+        elif args.command == "recheck-deck":
+            ws = _resolve_workspace(args.workspace, host_ws)
+            from .recheck import recheck_deck
+
+            res = recheck_deck(ws, args.run_id, args.pptx)
         elif args.command == "compile-slide":
             ws = _resolve_workspace(args.workspace, host_ws)
             spec_obj = _read_json_arg(args.spec, [ws, eng_root]) if args.spec else None
@@ -742,6 +760,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             raise EngineError("UNKNOWN_COMMAND", f"Unknown command: {args.command}")
         print(json.dumps(strip_review_tokens(res), ensure_ascii=False, indent=2, allow_nan=False))
+        if args.command == "recheck-deck" and not (isinstance(res, dict) and res.get("ok")):
+            return 1
         return 0
     except EngineError as err:
         print(json.dumps(strip_review_tokens(err.to_dict()), ensure_ascii=False, indent=2))

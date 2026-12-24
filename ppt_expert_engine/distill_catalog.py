@@ -213,7 +213,14 @@ def _expression_distance(
     page_b: dict[str, Any],
     feat_b: dict[str, Any],
 ) -> float | None:
-    """Compute weighted clustering distance; return None on hard split."""
+    """Compute weighted clustering distance; return None on hard split.
+
+    A3 over-merge defense: differing normalized text signatures contribute a
+    0.15 penalty term, which alone exceeds DISTANCE_THRESHOLD (0.12) so pages
+    with different text are never merged even when geometry coincides, while
+    landing inside the NEAR_DUPLICATE_MODE_SPLIT probe band (<= 0.30) so the
+    split pair is surfaced to humans as a possible missed merge.
+    """
     if feat_a["role_position_key"] != feat_b["role_position_key"]:
         return None
     if feat_a["primary_visual_carrier"] != feat_b["primary_visual_carrier"]:
@@ -241,8 +248,17 @@ def _expression_distance(
 
     carrier_dist = 0.0  # guaranteed equal after hard split
     dens_dist = _density_distance(feat_a["density_bucket"], feat_b["density_bucket"])
+    sig_a = page_a.get("text_signature")
+    sig_b = page_b.get("text_signature")
+    text_dist = 1.0 if (sig_a and sig_b and sig_a != sig_b) else 0.0
 
-    return 0.45 * geom_dist + 0.25 * topo_dist + 0.20 * carrier_dist + 0.10 * dens_dist
+    return (
+        0.35 * geom_dist
+        + 0.20 * topo_dist
+        + 0.20 * carrier_dist
+        + 0.10 * dens_dist
+        + 0.15 * text_dist
+    )
 
 
 def _variant_quality_key(item: tuple[dict[str, Any], dict[str, Any]]) -> tuple[int, int, int, int]:

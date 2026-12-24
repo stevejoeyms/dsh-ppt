@@ -127,6 +127,17 @@ def _check_for_l1_keys(obj: Any, l1_keys: set[str], prefix: str = "") -> None:
             _check_for_l1_keys(val, l1_keys, full_key)
 
 
+_DICT_OVERRIDE_KEYS: dict[str, set[str]] = {
+    "layout_checks": {"vertical_void_px"},
+    "title_style_rules": {
+        "min_slides",
+        "short_title_max_chars",
+        "ratio_threshold",
+        "max_question_titles",
+    },
+}
+
+
 def load_preset(
     profile_id: str = "consulting-async",
     override_path: str | Path | None = None,
@@ -198,6 +209,25 @@ def load_preset(
                 )
                 effective_profile["rule_pack"] = effective_rule_pack
                 applied_overrides["rule_pack"] = val
+                continue
+            if key in _DICT_OVERRIDE_KEYS:
+                if not isinstance(val, dict):
+                    raise EngineError("INVALID_PRESET_OVERRIDE", f"'{key}' override must be a YAML mapping.")
+                allowed_inner = _DICT_OVERRIDE_KEYS[key]
+                unknown_inner = sorted(set(val.keys()) - allowed_inner)
+                if unknown_inner:
+                    raise EngineError(
+                        "INVALID_PRESET_OVERRIDE",
+                        f"Unknown '{key}' key(s): {', '.join(unknown_inner)}",
+                        {"key": key, "unknown_keys": unknown_inner, "allowed_keys": sorted(allowed_inner)},
+                    )
+                for ik, iv in val.items():
+                    if isinstance(iv, bool) or not isinstance(iv, (int, float, str)):
+                        raise EngineError("INVALID_PRESET_OVERRIDE", f"'{key}.{ik}' must be a finite number or string.")
+                    if isinstance(iv, float) and not math.isfinite(iv):
+                        raise EngineError("INVALID_PRESET_OVERRIDE", f"'{key}.{ik}' must be a finite number.")
+                effective_profile[key] = {**(profile.get(key) or {}), **val}
+                applied_overrides[key] = val
                 continue
             if key not in bounds:
                 raise EngineError(

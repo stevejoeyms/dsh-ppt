@@ -84,9 +84,12 @@ def _make_test_pptx(path: Path, slide_count: int = 4) -> Path:
     for i in range(slide_count):
         s = prs.slides.add_slide(blank)
         tb = s.shapes.add_textbox(Inches(0.8), Inches(0.8), Inches(10.0), Inches(1.2))
-        tb.text_frame.text = f"Slide {i + 1} SECRET_REVENUE_2026"
+        # Identical text across slides: v7 A3 over-merge defense gives differing
+        # text signatures a 0.15 distance penalty, so pages must share normalized
+        # text to cluster into one expression mode (mirrors duplicate agenda pages).
+        tb.text_frame.text = "Quarterly Review SECRET_REVENUE_2026"
         tb2 = s.shapes.add_textbox(Inches(0.8), Inches(2.2), Inches(10.0), Inches(3.5))
-        tb2.text_frame.text = f"Detail bullet {i + 1}"
+        tb2.text_frame.text = "Detail bullet"
     prs.save(str(path))
     return path
 

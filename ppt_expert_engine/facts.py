@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -24,8 +25,10 @@ from .run_state import (
 )
 from .security import atomic_write_json, atomic_write_text, canonical_sha256
 
-_VALID_FACT_KINDS = {"quantitative", "qualitative", "threshold"}
+_VALID_FACT_KINDS = {"quantitative", "qualitative", "threshold", "entity", "timing"}
 _VALID_COMPARATORS = {"<=", ">=", "==", "<", ">"}
+_VALID_ENTITY_KINDS = {"person", "system", "system_of_systems", "process", "object"}
+_VALID_CONFIDENCE = {"high", "medium", "low"}
 
 
 def _utc_now() -> str:
@@ -52,7 +55,33 @@ def canonical_fact_base_sha256(fact_doc: dict[str, Any]) -> str:
         "sources": fact_doc.get("sources", []),
         "facts": fact_doc.get("facts", []),
     }
+    alignment = fact_doc.get("alignment") or []
+    if alignment:
+        body["alignment"] = alignment
     return canonical_sha256(body)
+
+
+def _validated_confidence(fact: dict[str, Any], idx: int, fid: str) -> str:
+    raw = fact.get("confidence")
+    if raw is None:
+        return "medium"
+    conf = str(raw).strip().lower()
+    if conf not in _VALID_CONFIDENCE:
+        raise EngineError(
+            "INVALID_FACT_BASE",
+            f"facts[{idx}] ('{fid}') invalid confidence {raw!r}; expected one of {sorted(_VALID_CONFIDENCE)}.",
+        )
+    return conf
+
+
+def _validate_string_list(fact: dict[str, Any], field: str, idx: int, fid: str) -> list[str]:
+    items = fact[field]
+    if not isinstance(items, list) or not all(isinstance(w, str) and w.strip() for w in items):
+        raise EngineError(
+            "INVALID_FACT_BASE",
+            f"facts[{idx}] ('{fid}') {field} must be a list of non-empty strings.",
+        )
+    return [w.strip() for w in items]
 
 
 def _validate_fact_base_payload(fact_base_data: Any) -> dict[str, Any]:
@@ -104,7 +133,12 @@ def _validate_fact_base_payload(fact_base_data: Any) -> dict[str, Any]:
                 f"facts[{idx}] invalid kind {kind!r}; expected one of {sorted(_VALID_FACT_KINDS)}.",
             )
 
-        for req_f in ("fact_id", "source_ref", "period"):
+        required_common = (
+            ("fact_id", "source_ref")
+            if kind in {"entity", "timing"}
+            else ("fact_id", "source_ref", "period")
+        )
+        for req_f in required_common:
             val = fact.get(req_f)
             if not isinstance(val, str) or not val.strip():
                 raise EngineError("INVALID_FACT_BASE", f"facts[{idx}] missing required non-empty '{req_f}'.")
@@ -118,8 +152,15 @@ def _validate_fact_base_payload(fact_base_data: Any) -> dict[str, Any]:
             "kind": kind,
             "fact_id": fid,
             "source_ref": fact["source_ref"].strip(),
-            "period": fact["period"].strip(),
         }
+        period_raw = fact.get("period")
+        if period_raw is not None:
+            if not isinstance(period_raw, str) or not period_raw.strip():
+                raise EngineError(
+                    "INVALID_FACT_BASE",
+                    f"facts[{idx}] ('{fid}') 'period' must be a non-empty string when present.",
+                )
+            norm_fact["period"] = period_raw.strip()
 
         if "allowed_wording" in fact and fact["allowed_wording"] is not None:
             aw = fact["allowed_wording"]
@@ -148,6 +189,45 @@ def _validate_fact_base_payload(fact_base_data: Any) -> dict[str, Any]:
                 raise EngineError("INVALID_FACT_BASE", f"facts[{idx}] ('{fid}') value must be a finite number.")
             norm_fact["unit"] = unit_val.strip()
             norm_fact["value"] = raw_val
+        elif kind == "entity":
+            for req_f in ("term", "refers_to"):
+                val = fact.get(req_f)
+                if not isinstance(val, str) or not val.strip():
+                    raise EngineError(
+                        "INVALID_FACT_BASE",
+                        f"facts[{idx}] ('{fid}') entity fact missing required non-empty '{req_f}'.",
+                    )
+                norm_fact[req_f] = val.strip()
+            ek = str(fact.get("entity_kind") or "").strip()
+            if ek not in _VALID_ENTITY_KINDS:
+                raise EngineError(
+                    "INVALID_FACT_BASE",
+                    f"facts[{idx}] ('{fid}') invalid entity_kind {ek!r}; expected one of {sorted(_VALID_ENTITY_KINDS)}.",
+                )
+            norm_fact["entity_kind"] = ek
+            for list_f in ("say", "never"):
+                if list_f in fact and fact[list_f] is not None:
+                    norm_fact[list_f] = _validate_string_list(fact, list_f, idx, fid)
+            norm_fact["confidence"] = _validated_confidence(fact, idx, fid)
+        elif kind == "timing":
+            for req_f in ("system", "trigger"):
+                val = fact.get(req_f)
+                if not isinstance(val, str) or not val.strip():
+                    raise EngineError(
+                        "INVALID_FACT_BASE",
+                        f"facts[{idx}] ('{fid}') timing fact missing required non-empty '{req_f}'.",
+                    )
+                norm_fact[req_f] = val.strip()
+            for opt_f in ("artifact", "where", "channel"):
+                if opt_f in fact and fact[opt_f] is not None:
+                    val = fact[opt_f]
+                    if not isinstance(val, str) or not val.strip():
+                        raise EngineError(
+                            "INVALID_FACT_BASE",
+                            f"facts[{idx}] ('{fid}') '{opt_f}' must be a non-empty string.",
+                        )
+                    norm_fact[opt_f] = val.strip()
+            norm_fact["confidence"] = _validated_confidence(fact, idx, fid)
         else:
             # qualitative: unit and numeric value are optional; require allowed_wording or statement/claim/value
             if isinstance(fact.get("unit"), str):
@@ -165,11 +245,46 @@ def _validate_fact_base_payload(fact_base_data: Any) -> dict[str, Any]:
 
         norm_facts.append(norm_fact)
 
+    alignment_raw = fact_base_data.get("alignment") or []
+    if not isinstance(alignment_raw, list):
+        raise EngineError("INVALID_FACT_BASE", "fact_base.alignment must be a list.")
+    norm_alignment: list[dict[str, Any]] = []
+    for aidx, item in enumerate(alignment_raw):
+        if not isinstance(item, dict):
+            raise EngineError("INVALID_FACT_BASE", f"alignment[{aidx}] must be an object.")
+        topic = item.get("topic")
+        conclusion = item.get("conclusion")
+        if not isinstance(topic, str) or not topic.strip():
+            raise EngineError("INVALID_FACT_BASE", f"alignment[{aidx}] missing non-empty 'topic'.")
+        if not isinstance(conclusion, str) or not conclusion.strip():
+            raise EngineError("INVALID_FACT_BASE", f"alignment[{aidx}] missing non-empty 'conclusion'.")
+        refs = item.get("fact_refs") or []
+        if not isinstance(refs, list) or not all(isinstance(r, str) and r.strip() for r in refs):
+            raise EngineError(
+                "INVALID_FACT_BASE",
+                f"alignment[{aidx}] fact_refs must be a list of fact_id strings.",
+            )
+        unknown = sorted({r.strip() for r in refs if r.strip() not in seen_fact_ids})
+        if unknown:
+            raise EngineError(
+                "INVALID_FACT_BASE",
+                f"alignment[{aidx}] references unknown fact_id(s): {unknown}.",
+            )
+        norm_alignment.append(
+            {
+                **item,
+                "topic": topic.strip(),
+                "conclusion": conclusion.strip(),
+                "fact_refs": [r.strip() for r in refs],
+            }
+        )
+
     return {
         "schema_version": str(fact_base_data.get("schema_version", "1.0")),
         "no_external_facts": no_external,
         "sources": norm_sources,
         "facts": norm_facts,
+        "alignment": norm_alignment,
     }
 
 
@@ -294,6 +409,18 @@ def confirm_fact_base(
             raise EngineError("FACT_BASE_NOT_FOUND", "fact_base.json does not exist for this run.")
 
         fact_doc = _load_json_dict(fb_path, "INVALID_FACT_BASE", "fact_base.json")
+        low_confidence = sorted(
+            str(f.get("fact_id") or "")
+            for f in fact_doc.get("facts", [])
+            if isinstance(f, dict) and str(f.get("confidence") or "").strip().lower() == "low"
+        )
+        if low_confidence:
+            raise EngineError(
+                "FACT_LOW_CONFIDENCE",
+                f"fact_base contains {len(low_confidence)} low-confidence fact(s): {', '.join(low_confidence)}; "
+                "human-verify and raise confidence before confirming.",
+                {"fact_ids": low_confidence},
+            )
         expected_token_sha = str(fact_doc.get("review_token_sha256") or "")
         if not expected_token_sha and fact_doc.get("review_token"):
             expected_token_sha = token_sha256(str(fact_doc["review_token"]))
@@ -483,3 +610,55 @@ def get_fact_base_status(rdir: Path) -> dict[str, Any] | None:
         "fact_count": len(fact_doc.get("facts", [])),
         **({"confirmed_at": confirmed_at} if confirmed_at else {}),
     }
+
+
+def _normalize_wording(text: str) -> str:
+    """NFKC (full/half-width folded) + casefold normalization for wording comparison."""
+    return unicodedata.normalize("NFKC", str(text)).lower()
+
+
+def _collect_strings(obj: Any, out: list[str]) -> None:
+    if isinstance(obj, str):
+        out.append(obj)
+    elif isinstance(obj, dict):
+        for value in obj.values():
+            _collect_strings(value, out)
+    elif isinstance(obj, list):
+        for value in obj:
+            _collect_strings(value, out)
+
+
+def check_banned_wording(rdir: Path, plan_doc: dict[str, Any]) -> None:
+    """Reject plan slides hitting entity facts' never[] banned wording (BANNED_WORDING).
+
+    No-op when fact_base.json is absent (legacy v4 runs) or declares no never[] entries.
+    """
+    fb_path = rdir / "fact_base.json"
+    if not fb_path.is_file():
+        return
+    fact_doc = _load_json_dict(fb_path, "INVALID_FACT_BASE", "fact_base.json")
+
+    banned: list[tuple[str, str]] = []
+    for fact in fact_doc.get("facts", []):
+        if isinstance(fact, dict) and str(fact.get("kind") or "").strip() == "entity":
+            fid = str(fact.get("fact_id") or "")
+            for phrase in fact.get("never") or []:
+                if isinstance(phrase, str) and phrase.strip():
+                    banned.append((fid, phrase.strip()))
+    if not banned:
+        return
+
+    for slide in plan_doc.get("slides", []):
+        if not isinstance(slide, dict):
+            continue
+        chunks: list[str] = []
+        _collect_strings(slide, chunks)
+        text = _normalize_wording(" ".join(chunks))
+        sid = str(slide.get("slide_id") or "")
+        for fid, phrase in banned:
+            if _normalize_wording(phrase) in text:
+                raise EngineError(
+                    "BANNED_WORDING",
+                    f"Slide '{sid}' uses banned wording '{phrase}' from entity fact '{fid}' never[].",
+                    {"slide_id": sid, "fact_id": fid, "banned_phrase": phrase},
+                )

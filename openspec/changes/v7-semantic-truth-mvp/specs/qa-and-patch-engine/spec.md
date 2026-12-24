@@ -3,11 +3,11 @@
 ## ADDED Requirements
 
 ### Requirement: Entity & Timing Fact Types With Confidence Fail-Closed
-系统 SHALL 扩展 `fact_base.json` 支持 `entity` 事实（必填 `term`/`refers_to`/`entity_kind ∈ {person, system, system_of_systems, process, object}`，可选 `say[]`/`never[]`/`confidence ∈ {high, medium, low}` 缺省 `medium`）与 `timing` 事实（必填 `system`/`trigger`，可选 `artifact`/`where`/`channel`/`confidence`）；既有三类事实校验与既有 v5 事实基座 MUST 保持不变；`confirm-fact-base` 对含 `confidence: low` 条目者 MUST 以 `FACT_LOW_CONFIDENCE` Fail-Closed 拒绝且零写入（不经人工修正不得继承）；计划文本命中已确认 `entity` 事实 `never[]` 禁语时 `save-plan`/`confirm-plan` MUST 以 `BANNED_WORDING` 拒绝并指出违规 `slide_id` 与词条。
+系统 SHALL 扩展 `fact_base.json` 支持 `entity` 事实（必填 `term`/`refers_to`/`entity_kind`，可选 `say[]`/`never[]`/`confidence ∈ {high, medium, low}` 缺省 `medium`）与 `timing` 事实（必填 `system`/`trigger`，可选 `artifact`/`where`/`channel`/`confidence`）；既有三类事实校验与既有 v5 事实基座行为 MUST 保持不变；`confirm-fact-base` 对含 `confidence: low` 条目者 MUST 以 `FACT_LOW_CONFIDENCE` Fail-Closed 拒绝且零写入；计划文本命中已确认 `entity` 事实 `never[]` 禁语时 `save-plan`/`confirm-plan` MUST 以 `BANNED_WORDING` 拒绝并指出违规页与词条。
 
 #### Scenario: AC-52 实体/时点事实确认门、低置信阻断与禁语拦截
-- **WHEN** 分别提交（a）含合法 `entity`（`term: CBW`、`never: ["CBW 坐席"]`）与 `timing`（`system: AI打码`、`trigger: 挂机之后`）事实的 `fact_base.json` 执行 `save-fact-base` → `confirm-fact-base`，（b）含 `confidence: low` 条目的事实基座执行 `confirm-fact-base`，（c）确认后将「CBW 坐席」写入某页标题执行 `save-plan`，（d）仅含既有三类事实的 v5 夹具执行完整确认流程
-- **THEN** （a）确认成功且 `confirmed_fact_base_sha256` 覆盖新类型字段；（b）以 `FACT_LOW_CONFIDENCE` 零副作用拒绝，修正置信度后可确认；（c）以 `BANNED_WORDING` 拒绝并指出违规页与词条；（d）行为与既有用例完全一致（向后兼容不破坏）。
+- **WHEN** 分别提交（a）含合法 `entity`（`term: CBW`、`entity_kind: system`、`never: ["CBW 坐席"]`）与 `timing`（`system: AI打码`、`trigger: 挂机之后`）事实的 `fact_base.json` 执行 `save-fact-base` → `confirm-fact-base`，（b）含 `confidence: low` 条目的事实基座执行 `confirm-fact-base`，（c）确认后将「CBW 坐席」写入某页标题执行 `save-plan`，（d）仅含既有三类事实的 v5 夹具执行完整确认流程
+- **THEN** （a）确认成功且 `confirmed_fact_base_sha256` 覆盖新类型字段，`entity_kind` 仅接受 `{person, system, system_of_systems, process, object}`（非法值拒绝）；（b）以 `FACT_LOW_CONFIDENCE` 零副作用拒绝，修正置信度后可确认；（c）以 `BANNED_WORDING` 拒绝并指出违规页与词条；（d）行为与既有用例完全一致（向后兼容不破坏）。
 
 ### Requirement: Declarative Semantic Binding & Cross-Page Consistency
 系统 SHALL 支持声明式语义绑定：计划页可携带 `fact_refs[]`（引用事实基座 `fact_id`），SVG 元素可携带 `data-fact-id` 与 `data-fact-value` 属性；`qa-lint --stage pre` MUST 校验（1）声明的 `fact_id` 存在于已确认事实基座，否则 `UNKNOWN_FACT_REF` 阻断；（2）同一 `fact_id` 的 `data-fact-value` 跨页归一化后必须一致且与事实基座规范值/`allowed_wording` 相符，冲突以 `FACT_BINDING_CONFLICT` 红灯阻断并列出全部冲突页（同一事实在泳道图与表格两处相反即 F01 复现场景）；（3）`visual_carrier ∈ {timeline, swimlane, matrix, table}` 且零绑定的页面记入非阻断黄灯 `UNBOUND_STRUCTURED_PAGE` 清单。绑定校验 MUST 在渲染前执行、零副作用拒绝。
@@ -35,11 +35,11 @@
 
 #### Scenario: AC-56 人工改稿重验独立报告与运行态零写入
 - **WHEN** 对交付后被人工修改 3 页的 `.pptx` 调用 `recheck-deck`，随后检查 `run_state.json`/`delivery-gate` 行为；以及对 `.pptm` 与越权路径调用
-- **THEN** 生成独立 `recheck_report.json`（记录改动文件哈希与逐项结果，`recheck_verdict` 如实反映问题），`run_state.stage` 与既有报告字节不变，`delivery-gate` 仍按原导出哈希裁决（不因 recheck 通过而放行）；非法输入 Fail-Closed 拒绝且零落盘。
+- **THEN** 生成独立 `recheck_report.json`（记录改动文件哈希与逐项结果，`recheck_verdict` 如实反映问题），`run_state.stage` 与既有报告字节不变，`delivery-gate` 仍按原导出哈希裁决（不因 recheck 通过而放行）；非法输入 Fail-Closed 拒绝且零落盘（`INVALID_INPUT` verdict 仅经 CLI JSON 返回，不创建 recheck 目录）；PPTX 中无法读回的语义绑定属性 MUST 如实标记 `NOT_VERIFIED`，不得据此宣称语义复检 PASS。
 
 ### Requirement: Windows PowerPoint COM Renderer Backend
-系统 SHALL 在 `render_preview.py` 的 `RendererBackend` 协议下新增 Windows PowerPoint COM 后端（经 PowerShell 子进程驱动，零新增 Python 依赖）：调用前查杀卡死 `POWERPNT` 进程、结束时 finally 保证 `Quit`、隔离 profile 目录；后端选择顺序 MUST 为 LibreOffice → PowerPoint COM（仅 `win32`）→ 无渲染器；`--required` 语义不变：全部后端不可用时落盘 `status="UNVERIFIED"`、`delivery_eligible=false` 并以 `RENDERER_UNAVAILABLE` 拒绝，MUST NOT 伪报 PASS；COM 后端逐页导出失败 MUST 记入 `render_report.json` 的 `checks[]` 而非静默降级。
+系统 SHALL 在 `render_preview.py` 的 `RendererBackend` 协议下新增 Windows PowerPoint COM 后端（经 PowerShell 子进程驱动，零新增 Python 依赖），本期 MUST 标记为实验能力（无真实 Windows E2E 验收前不得作为交付依赖）：打开 deck MUST 只读/无窗口/禁宏/禁保存并使用隔离 profile，结束时 finally 先 Close 再 Quit；MUST 仅清理本后端 PID 登记快照之外新增的 `POWERPNT` 进程（MUST NOT 按进程名全局查杀）；路径经参数/环境变量传递；后端顺序 MUST 为 LibreOffice → COM（仅 win32）→ 无渲染器；`--required` 语义不变且 MUST NOT 伪报 PASS；逐页导出失败 MUST 记入 `render_report.json` 的 `checks[]`。
 
 #### Scenario: AC-57 COM 后端可用性探测、卡死进程兜底与非 win32 行为不变
 - **WHEN** 在 `win32` 环境 LibreOffice 缺失时调用 `render-preview --required`（含模拟卡死 `POWERPNT` 进程场景），以及在非 `win32` 环境无渲染器时调用
-- **THEN** `win32` 下 COM 后端被选中且导出前清理卡死进程、结束后无残留进程；COM 不可用时按既有语义落盘 `UNVERIFIED` 并返回 `RENDERER_UNAVAILABLE`；非 `win32` 行为与既有用例完全一致（`SKIPPED_NO_RENDERER` / `RENDERER_UNAVAILABLE`）。
+- **THEN** `win32` 下 COM 后端被选中，禁宏经 `AutomationSecurity` 强制、启动前登记 `POWERPNT` PID 快照、导出前清理卡死进程、结束后仅按登记 PID 清理新增残留（不按进程名全局查杀）；COM 不可用时按既有语义落盘 `UNVERIFIED`（含 `checks[]` 与 `failure_code`）并返回 `RENDERER_UNAVAILABLE`；非 `win32` 行为与既有用例完全一致（`SKIPPED_NO_RENDERER` / `RENDERER_UNAVAILABLE`）。

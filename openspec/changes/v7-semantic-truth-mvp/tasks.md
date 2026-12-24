@@ -12,21 +12,21 @@
 
 ## Wave 2 — 语义真源与检查补全（T6–T9）
 
-- [ ] T6 (AC-52) `facts.py`：`entity`/`timing` 类型 schema 校验 + `alignment` 可选块；`confirm-fact-base` 低置信阻断（`FACT_LOW_CONFIDENCE`）；`workflow.py` save/confirm-plan 禁语校验（`BANNED_WORDING`，含全半角/大小写归一化）。单测：新类型确认、低置信拒绝、禁语命中、v5 旧夹具零回归。
-- [ ] T7 (AC-53) plan `fact_refs[]` + SVG `data-fact-id/value` 透传（compile-slide 链路）；`qa_lint.py` pre 绑定勾稽 pass：`UNKNOWN_FACT_REF`/`FACT_BINDING_CONFLICT` 红灯、`UNBOUND_STRUCTURED_PAGE` 黄灯。契约测试：F01 复现（泳道 vs 表格冲突阻断）、属性经编译不丢失。
-- [ ] T8 (AC-54) `qa_lint.py` pre 版式完整性族：孤儿结论线/竖向空洞>阈值/跨页重复标题/同级样式漂移；阈值读 `design_contract.json`（缺省 150px + `threshold_source`）。单测：四规则正负例、契约阈值覆盖默认值。
-- [ ] T9 (AC-55) `workflow.py` confirm-plan 标题 5 规则统计 → `title_style_warnings[]` + `--ack-title-style` 逐项放行（`TITLE_STYLE_UNACKED` 阻断）；阈值接入 presets profile L2 覆盖治理。单测：全名词标题册拒绝→ack 放行、合规册免 ack、非法 warning_id 拒绝。
+- [x] T6 (AC-52) `facts.py`：`entity`/`timing` 类型 schema 校验 + `alignment` 可选块；`confirm-fact-base` 低置信阻断（`FACT_LOW_CONFIDENCE`）；`workflow.py` save/confirm-plan 禁语校验（`BANNED_WORDING`，含全半角/大小写归一化）。单测：新类型确认、低置信拒绝、禁语命中、v5 旧夹具零回归。
+- [x] T7 (AC-53) plan `fact_refs[]` + SVG `data-fact-id/value` 透传（compile-slide 链路）；`qa_lint.py` pre 绑定勾稽 pass：`UNKNOWN_FACT_REF`/`FACT_BINDING_CONFLICT` 红灯、`UNBOUND_STRUCTURED_PAGE` 黄灯。契约测试：F01 复现（泳道 vs 表格冲突阻断）、属性经编译不丢失。
+- [x] T8 (AC-54) `qa_lint.py` pre 版式完整性族：孤儿结论线/竖向空洞>阈值/跨页重复标题/同级样式漂移；阈值读 `design_contract.json`（缺省 150px + `threshold_source`）。单测：四规则正负例、契约阈值覆盖默认值。
+- [x] T9 (AC-55) `workflow.py` confirm-plan 标题 5 规则统计 → `title_style_warnings[]` + `--ack-title-style` 逐项放行（`TITLE_STYLE_UNACKED` 阻断）；阈值接入 presets profile L2 覆盖治理。单测：全名词标题册拒绝→ack 放行、合规册免 ack、非法 warning_id 拒绝。
 
 ## Wave 3 — 闭环与补课（T10–T12）
 
-- [ ] T10 (AC-56) `cli.py` + 引擎薄模块 `recheck-deck`：复用 `lint_post_pptx` + T8/T7 检查，落 `.review/rechecks/<id>/recheck_report.json`；run_state 调用前后快照一致；`.pptm`/越界拒绝。契约测试：改稿重验、运行态零写入、不出 delivery_eligible。
-- [ ] T11 (AC-57) `render_preview.py`：PowerPoint COM 后端（PowerShell `-EncodedCommand`、taskkill 卡死进程、finally Quit、win32 guard）；后端顺序 LibreOffice→COM→无；失败落 `checks[]`。单测（macOS mock 子进程）：探测/兜底/非 win32 行为不变。
-- [ ] T12 (AC-62) `index.js` 白名单 +`recheck-deck`（复核 ≤250 LOC）；SKILL.md 插入「主题与背景对齐」阶段（七必问/四表/退出条件）与 recheck 指引，三端字节一致复制；插件契约测试同步。
+- [x] T10 (AC-56) `cli.py` + 引擎薄模块 `recheck-deck`：复用 `lint_post_pptx` + T8/T7 检查，落 `.review/rechecks/<id>/recheck_report.json`；run_state 调用前后快照一致；`.pptm`/越界拒绝。契约测试：改稿重验、运行态零写入、不出 delivery_eligible。
+- [x] T11 (AC-57) `render_preview.py`：PowerPoint COM 后端（PowerShell `-EncodedCommand`、taskkill 卡死进程、finally Quit、win32 guard）；后端顺序 LibreOffice→COM→无；失败落 `checks[]`。单测（macOS mock 子进程）：探测/兜底/非 win32 行为不变。
+- [x] T12 (AC-62) `index.js` 白名单 +`recheck-deck`（复核 ≤250 LOC）；SKILL.md 插入「主题与背景对齐」阶段（七必问/四表/退出条件）与 recheck 指引，三端字节一致复制；插件契约测试同步。
 
 ## T13 封板验证
 
-- [ ] 全量 pytest + `node tests/test_plugin_contract.mjs` + `openspec validate v7-semantic-truth-mvp --strict` + 三端 SKILL.md 哈希一致 + `third_party/ppt-master` git diff 为空 + 完整 `scripts/run_gate.py` 一次，摘要记入 verification.md。
-- [ ] T14 Kimi（kimi3.1pro）独立架构/技术方案对照 + 完成品 review，采纳项修复后复跑定向测试。
+- [x] 全量 pytest + `node tests/test_plugin_contract.mjs` + `openspec validate v7-semantic-truth-mvp --strict` + 三端 SKILL.md 哈希一致 + `third_party/ppt-master` git diff 为空 + 完整 `scripts/run_gate.py` 一次，摘要记入 verification.md。
+- [x] T14 Kimi（kimi3.1pro）独立架构/技术方案对照 + 完成品 review，采纳项修复后复跑定向测试。
 
 ## 对抗与边界测试矩阵（固化）
 

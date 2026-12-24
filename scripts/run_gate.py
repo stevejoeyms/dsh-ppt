@@ -13,11 +13,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-REQUIRED_SCENARIOS = [f"AC-{i:02d}" for i in range(1, 52)]
+REQUIRED_SCENARIOS = [f"AC-{i:02d}" for i in range(1, 63)]
 REQUIRED_GATE_STEPS = (
     "vendor_attribution_guard",
     "offline_deps_audit",
     "python_unittest",
+    "python_pytest_v7",
     "node_plugin_contract",
     "openspec_validate",
 )
@@ -74,6 +75,17 @@ SCENARIO_EVIDENCE_MAP = {
     "AC-49": "tests/test_v6_m2_e2e_binding.py::TestV6M2E2EBinding::test_ac49_4_layer_negatives_and_full_positive_e2e",
     "AC-50": "tests/test_v6_m3_assist.py::TestV6M3Assist::test_ac50_assist_boundaries_fallback_sanitization_and_cache_isolation",
     "AC-51": "tests/test_v6_m3_assist.py::TestV6M3Assist::test_ac51_full_regression_legacy_allowlist_and_vendor_untouched",
+    "AC-52": "tests/test_v7_facts_mvp.py::TestLowConfidenceGate::test_confirm_rejects_low_confidence_zero_writes",
+    "AC-53": "tests/test_v7_semantic_mvp.py::TestSemanticBindings::test_conflicting_values_across_pages_block",
+    "AC-54": "tests/test_v7_semantic_mvp.py::TestLayoutFamily::test_vertical_void_yellow_with_default_threshold",
+    "AC-55": "tests/test_v7_semantic_mvp.py::TestTitleStyleGate::test_abstract_noun_titles_flagged",
+    "AC-56": "tests/test_v7_semantic_mvp.py::TestRecheck::test_invalid_extension_zero_writes",
+    "AC-57": "tests/test_v7_semantic_mvp.py::TestComBackend::test_ps_script_safety_shape",
+    "AC-58": "tests/test_v7_semantic_mvp.py::TestTextHardSplit::test_different_text_same_geometry_not_merged_but_in_probe_band",
+    "AC-59": "tests/test_v7_semantic_mvp.py::TestTrackForceAndShapeProbe::test_force_a_cannot_override_uneditable_conditions",
+    "AC-60": "tests/test_v7_distill_mvp.py::TestPreviewSeparation::test_preview_deck_marked_human_preview_only",
+    "AC-61": "tests/test_v7_distill_mvp.py::TestEntryRoutingGuidance::test_standard_over_budget_suggests_case_deck",
+    "AC-62": "tests/test_plugin_contract.mjs::9. V3 plugin contract: ALLOWED_COMMANDS, <=250 LOC, 3-way SKILL.md parity, and get-run-state fail-closed on corrupt .review JSON",
 }
 
 
@@ -271,6 +283,9 @@ def _check_scenario_passed(test_ref: str, py_output: str, node_output: str) -> b
     if len(parts) != 3:
         return False
     file_rel, cls_name, meth_name = parts
+    if file_rel.startswith("tests/test_v7_"):
+        pat_pytest = re.compile(rf"^{re.escape(test_ref)}\s+PASSED\b", re.MULTILINE)
+        return bool(pat_pytest.search(py_output))
     mod_name = Path(file_rel).stem
     pat = re.compile(
         rf"^{re.escape(meth_name)}\s+\({re.escape(mod_name)}\.{re.escape(cls_name)}\.{re.escape(meth_name)}\)(?:\r?\n[^\n]+)?\s+\.\.\.\s+ok\s*$",
@@ -291,6 +306,18 @@ def main(argv: list[str] | None = None) -> int:
         _run_step("vendor_attribution_guard", [py, "third_party/ppt-master/skills/ppt-master/scripts/attribution_guard.py"]),
         _run_offline_deps_audit(ROOT),
         _run_step("python_unittest", [py, "-m", "unittest", "discover", "-s", "tests", "-v"]),
+        _run_step(
+            "python_pytest_v7",
+            [
+                py,
+                "-m",
+                "pytest",
+                "tests/test_v7_facts_mvp.py",
+                "tests/test_v7_semantic_mvp.py",
+                "tests/test_v7_distill_mvp.py",
+                "-v",
+            ],
+        ),
         _run_step("node_plugin_contract", ["node", "--test", "tests/test_plugin_contract.mjs"]),
         _run_step("openspec_validate", ["openspec", "validate", "--all", "--strict"]),
     ]
@@ -298,6 +325,7 @@ def main(argv: list[str] | None = None) -> int:
     outputs = {s["name"]: out for s, out in raw_steps}
 
     py_out = outputs.get("python_unittest", "")
+    py_out = py_out + "\n" + outputs.get("python_pytest_v7", "")
     node_out = outputs.get("node_plugin_contract", "")
     step_map = {s["name"]: s["status"] for s in steps}
 

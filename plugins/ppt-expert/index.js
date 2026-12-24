@@ -45,6 +45,7 @@ export const ALLOWED_COMMANDS = [
   "save-review-report",
   "render-preview",
   "delivery-gate",
+  "recheck-deck",
 ];
 
 export const name = "ppt-expert";

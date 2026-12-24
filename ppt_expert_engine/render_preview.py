@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
@@ -219,6 +220,198 @@ class LibreOfficeRenderer:
         return sorted(work_dir.glob("slide-*.png"), key=_slide_png_sort_key)
 
 
+_COM_EXPORT_PS = """
+$ErrorActionPreference = 'Stop'
+$src = $env:DSH_PPTX_SRC
+$out = $env:DSH_PPT_OUT
+$width = [int]$env:DSH_PPT_WIDTH
+$app = New-Object -ComObject PowerPoint.Application
+$app.AutomationSecurity = 3
+try {
+    $pres = $app.Presentations.Open($src, $true, $false, $false)
+    try {
+        $i = 0
+        foreach ($slide in $pres.Slides) {
+            $i = $i + 1
+            $name = 'slide-{0:d2}.png' -f $i
+            try {
+                $slide.Export((Join-Path $out $name), 'PNG', $width, [int]($width * 0.5625))
+                Write-Output ("PAGE {0} OK" -f $i)
+            } catch {
+                Write-Output ("PAGE {0} FAIL {1}" -f $i, $_.Exception.Message)
+            }
+        }
+    } finally {
+        $pres.Close()
+    }
+} finally {
+    $app.Quit()
+}
+"""
+
+
+def _powerpnt_pids() -> set[str]:
+    """Best-effort snapshot of running POWERPNT.EXE PIDs (win32 only).
+
+    Used as a PID registry: only POWERPNT processes that appear AFTER this
+    backend spawned PowerShell are eligible for cleanup (never global kill
+    by image name, protecting the user's own unsaved presentations).
+    """
+    if sys.platform != "win32":
+        return set()
+    try:
+        proc = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq POWERPNT.EXE", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except Exception:
+        return set()
+    pids: set[str] = set()
+    for line in (proc.stdout or "").splitlines():
+        parts = [p.strip().strip('"') for p in line.split('","')]
+        if len(parts) >= 2 and parts[1].isdigit():
+            pids.add(parts[1])
+    return pids
+
+
+def _kill_registered_pids(pids: set[str]) -> None:
+    for pid in sorted(pids):
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=15)
+        except Exception:
+            pass
+
+
+def _parse_com_page_checks(stdout: str) -> list[dict[str, Any]]:
+    checks: list[dict[str, Any]] = []
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if not line.startswith("PAGE "):
+            continue
+        parts = line.split(" ", 3)
+        entry: dict[str, Any] = {
+            "check": "com_page_export",
+            "page": parts[1] if len(parts) > 1 else "?",
+            "ok": len(parts) > 2 and parts[2] == "OK",
+        }
+        if not entry["ok"] and len(parts) > 3:
+            entry["error"] = parts[3][:200]
+        checks.append(entry)
+    return checks
+
+
+class PowerPointComRenderer:
+    """EXPERIMENTAL Windows PowerPoint COM renderer (win32 only, AC-57).
+
+    Security boundaries: paths travel via environment variables (never string-
+    interpolated into script source), the deck opens read-only with no window and
+    macros disabled, only this backend's own spawned process tree is killed on
+    timeout (no global taskkill by image name), and Close/Quit run in finally.
+    Must not be treated as a delivery dependency until real Windows E2E passes.
+    """
+
+    backend_id = "powerpoint_com"
+    fidelity_tier = "ms_office"
+    experimental = True
+
+    @staticmethod
+    def _find_powershell() -> str | None:
+        if sys.platform != "win32":
+            return None
+        return shutil.which("powershell") or shutil.which("pwsh")
+
+    def probe(self) -> dict[str, Any] | None:
+        ps = self._find_powershell()
+        if not ps:
+            return None
+        return {
+            "backend_id": self.backend_id,
+            "fidelity_tier": self.fidelity_tier,
+            "powershell": ps,
+            "experimental": True,
+        }
+
+    def render(
+        self,
+        pptx_path: Path,
+        work_dir: Path,
+        dpi: int = 150,
+        timeout_sec: int = 120,
+    ) -> list[Path]:
+        info = self.probe()
+        if not info:
+            raise EngineError(
+                "RENDERER_UNAVAILABLE",
+                "PowerPoint COM backend requires win32 with PowerShell available.",
+                {"backend_id": self.backend_id},
+            )
+        work_dir.mkdir(parents=True, exist_ok=True)
+        for stale in work_dir.glob("slide-*.png"):
+            stale.unlink(missing_ok=True)
+
+        encoded = base64.b64encode(_COM_EXPORT_PS.encode("utf-16-le")).decode("ascii")
+        env = dict(os.environ)
+        env["DSH_PPTX_SRC"] = str(Path(pptx_path).resolve())
+        env["DSH_PPT_OUT"] = str(work_dir.resolve())
+        env["DSH_PPT_WIDTH"] = str(max(960, int(dpi * 13.333)))
+        env["USERPROFILE"] = tempfile.mkdtemp(prefix="dsh_ppt_com_profile_")
+
+        pids_before = _powerpnt_pids()
+        proc = subprocess.Popen(
+            [info["powershell"], "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True
+            )
+            _kill_registered_pids(_powerpnt_pids() - pids_before)
+            try:
+                proc.communicate(timeout=10)
+            except Exception:
+                pass
+            raise EngineError(
+                "RENDER_PREVIEW_FAILED",
+                f"PowerPoint COM export timed out after {timeout_sec}s; spawned process tree (PID {proc.pid}) and registered POWERPNT PIDs terminated.",
+                {
+                    "backend_id": self.backend_id,
+                    "pid": proc.pid,
+                    "powerpnt_registry_cleanup": True,
+                    "checks": [
+                        {
+                            "check": "com_export_timeout",
+                            "ok": False,
+                            "timeout_sec": timeout_sec,
+                        }
+                    ],
+                },
+            )
+
+        checks = _parse_com_page_checks(stdout)
+        failed_pages = [c for c in checks if not c.get("ok")]
+        _kill_registered_pids(_powerpnt_pids() - pids_before)
+
+        pngs = sorted(work_dir.glob("slide-*.png"), key=_slide_png_sort_key)
+        if proc.returncode != 0 or failed_pages or not pngs:
+            raise EngineError(
+                "RENDER_PREVIEW_FAILED",
+                f"PowerPoint COM export failed (rc={proc.returncode}, pages={len(pngs)}, failed_exports={len(failed_pages)}).",
+                {
+                    "stderr": (stderr or "").strip()[-400:],
+                    "backend_id": self.backend_id,
+                    "checks": checks,
+                },
+            )
+        return pngs
+
+
 _RENDERER_REGISTRY: dict[str, RendererBackend] = {}
 
 
@@ -241,6 +434,7 @@ def resolve_renderer(backend: str = "auto") -> RendererBackend | None:
 
 
 register_renderer(LibreOfficeRenderer())
+register_renderer(PowerPointComRenderer())
 
 
 def check_page_count(png_paths: list[Path], expected_count: int | None) -> dict[str, Any]:
@@ -422,6 +616,8 @@ def _persist_unverified_render(
     src: Path,
     export_sha: str,
     backend_req: str,
+    checks: list[dict[str, Any]] | None = None,
+    failure_code: str | None = None,
 ) -> None:
     render_id = f"r{int(state.get('revision', 1)):03d}_{export_sha[:8]}_unverified"
     render_dir = resolve_writable_workspace_path(rdir / ".review" / "renders" / render_id, ws)
@@ -438,6 +634,8 @@ def _persist_unverified_render(
         "backend_id": backend_req,
         "fidelity_tier": None,
         "pages": [],
+        "checks": checks or [],
+        **({"failure_code": failure_code} if failure_code else {}),
         "contact_sheets": [],
         "render_sha256": None,
         "rendered_at": _utc_now(),
@@ -555,7 +753,24 @@ def render_pptx_preview(
         )
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    png_paths = renderer.render(src, out_dir, dpi=dpi, timeout_sec=timeout_sec)
+    try:
+        png_paths = renderer.render(src, out_dir, dpi=dpi, timeout_sec=timeout_sec)
+    except EngineError as exc:
+        if rdir is not None and required:
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            _persist_unverified_render(
+                rdir,
+                ws,
+                run_id,  # type: ignore[arg-type]
+                state,
+                manifest,
+                src,
+                export_sha,
+                backend,
+                checks=detail.get("checks"),
+                failure_code=exc.code,
+            )
+        raise
 
     prs = Presentation(str(src))
     expected_count = len(ordered_slide_ids) if ordered_slide_ids else len(prs.slides)
