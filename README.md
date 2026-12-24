@@ -70,7 +70,7 @@ cd plugins/ppt-expert && npm pack --pack-destination ../../dist
 后续优化统一记录在 [`docs/BACKLOG.md`](docs/BACKLOG.md)。当前封板版本（v7-semantic-truth-mvp）已交付语义真源 MVP（对齐前置并入事实基座、声明式跨页绑定、版式与标题黄灯门、recheck-deck、COM 实验后端、蒸馏侧修复）；下一批重点候选：
 
 - **整篇语义理解闭环**：计划顶层新增 `deck_thesis`（全册主旨）/ `storyline_arc`（论证链），`get-slide-brief` 返回 `deck_context`（全册标题链/核心主张/四表摘要/本页事实），并增加意图对齐黄灯检查——让“模型理解整篇要表达的内容”从隐性上下文变成显式资产与可校验项。
-- **离线包免安装直用**：面向无法执行安装脚本的环境，提供**一条命令**（包根 `use_ppt_expert.cmd`）直接使用解压后的离线包（不装 MSI、不改 PATH、不建全局 venv、不要求管理员；插件与引擎/渲染链开箱可用）。
+- **离线包免安装直用**：面向无法执行安装脚本的环境，最终交付为三个文件：**离线 tar + 外部 `use_ppt_expert.cmd` + 软件包**；在外部运行该命令即一次性完成解压与全部装配（不装 MSI、不改 PATH、不建全局 venv、不要求管理员），插件与引擎/渲染链开箱可用。
 - 其他延期项：COM 后端真机 E2E、`confirm-template` 机器侧消费 mode 复核清单、recheck 语义读回、Gate 多证据表等，详见 backlog。
 
 ## 测试与门禁验证

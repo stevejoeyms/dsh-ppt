@@ -37,9 +37,9 @@
 - Poppler/LibreOffice 均可按绝对路径使用（无需写入 PATH）；
 - wheels 可用 `pip install --no-index --find-links wheels_win64 --target <dir>` 落入本地目录而非系统环境。
 
-**交付形态（已确认）**：离线包根目录提供**一条命令/一个 `.cmd`**（如 `use_ppt_expert.cmd`，双击或命令行执行均可），内部调用 `scripts/use_offline.ps1`；执行后本机无需任何安装（不装 MSI、不改 PATH、不建全局 venv、不要求管理员）即可直接使用 PPT Expert 插件与引擎/渲染链（复用环境已有 LibreOffice，缺失时用包内便携渲染器按绝对路径调用）。默认只影响当前会话/当前进程环境；如需持久化再显式加 `--persist`。README 只需给出这一条命令。
+**交付形态（已确认）**：**命令脚本放在离线包外部**（与 tar 同目录，不塞进包里）。外部 `.cmd`（如 `use_ppt_expert.cmd`）一条命令一次性完成：解压 tar + 后续全部动作（依赖/渲染器复用、会话级环境变量、插件接线、SKILL 就位、`preflight` 冒烟），全程不安装（不装 MSI、不改 PATH、不建全局 venv、不要求管理员）。最终交付物为**三个文件**：① 离线 tar ② 外部 `.cmd` ③ 软件包（可用程序包/装配后的程序目录）；默认只影响当前会话/当前进程环境，持久化须显式 `--persist`。README 只需给出这一条命令。
 
-候选方案：新增会话级免安装启动脚本（如 `scripts/use_offline.ps1`）：
+候选方案：新增会话级免安装启动脚本（如 `scripts/use_offline.ps1`，由外部 `.cmd` 调用）：
 1. 定位解压后的 package 根目录（`PackageRoot`）；
 2. 依赖：复用 `PPT_EXPERT_PYTHON` / DSH 内置 Python / 系统 Python，缺失时 `--target` 本地 `.deps` 并注入 `PYTHONPATH`（不建全局 venv、不装系统包）；
 3. 渲染器：优先复用环境已有 LibreOffice（`soffice.exe`）；Poppler 解到包内本地目录并仅进程级 PATH；不执行 MSI；
