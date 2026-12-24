@@ -128,7 +128,7 @@ def _check_for_l1_keys(obj: Any, l1_keys: set[str], prefix: str = "") -> None:
 
 
 _DICT_OVERRIDE_KEYS: dict[str, set[str]] = {
-    "layout_checks": {"vertical_void_px"},
+    "layout_checks": {"vertical_void_px", "conclusion_band_px"},
     "title_style_rules": {
         "min_slides",
         "short_title_max_chars",

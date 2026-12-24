@@ -44,3 +44,19 @@
 终审「重要但可延后」项处置：`~/.dsh` 安装副本过期 → **已同步**（三副本 md5 一致）；`--ack` 空列表 argparse 边界（v6 治理测试暴露）→ **已修**（`nargs="*"`）；plan 层 `fact_refs` 全量校验、compiler manifest 记录事实哈希/绑定规则版本、compile 前语义零副作用校验、局部 lint 跨页 NOT_VERIFIED 范围标识 → **延期 v7.1**（不阻断本期：绑定勾稽在 qa-lint pre 已红灯闭环）；COM 后端无真实 Windows E2E → 维持**实验能力标记**，spec 已明示不得作为交付依赖。
 
 终审核对表中「未采纳/未闭环」四项（可见文本校验、Track 实证、构建事实哈希、compile 零副作用）：前两项本轮已闭环（B1/B3），后两项延期 v7.1 并在此记录权威归属。
+
+## 封板复核（Kimi k3.1-pro round 2，封板提交 7f33a65 后）
+
+第二轮只读 review 结论仍为「需返工」，提出 5 项阻断（B3/B2 残留、AC-54 不完整、AC-61 不符场景、封板证据不可信）。逐项处置：
+
+| # | 阻断项 | 处置 |
+|---|---|---|
+| K2-1 | B3/AC-59 未修：`materialize_variants` 用变体序号 `pos+1` 而非源页号 `page_number` 做形状级探测；探测 `None`（无法验证）仍写 `editability_verified=True` | **已修**：改用 `variant["page_number"]`（缺省回退 `pos+1`）；`editability_verified = (probe is True)`——`None` 记 `+shape_level_unverified` 且 `editability_verified=False`，`assert_editable_variant` 以 `REFERENCE_ONLY_VARIANT` 拒绝编译并明示「Track A 但形状级未验证」；`force_track` 逻辑不变。测试：`test_materialize_probe_uses_source_page_and_none_is_not_verified`（断言探测调用页号 `[7,9,3]`、None 不标 verified、未验证编译阻断） |
+| K2-2 | B2/AC-58 部分修：`distill_index` 掩码所有 ≤3 位纯数字 chunk，正文/阶段数如「3」「4」仍会被误当页码导致误并；年份/阶段数反例测试缺失 | **已修**：改为仅当纯数字 chunk 等于**本页自身页码**（`int(chunk) == page_number`，≤4 位）才掩码为 `#`；年份（2024/2025）、正文阶段数（3/4）、金额等一律保留字面。新增 `TestTextSignatureMasking` 三例（页码标签掩码→同签名；年份不同→异签名；非页码数字→异签名） |
+| K2-3 | AC-54 不完整：结论线带宽 ±4px 硬编码未读契约；`LAYOUT_SIBLING_STYLE_DRIFT` 只查填充不查描边、不分角色 | **已修**：`_lint_page_layout` 读取 `layout_checks.conclusion_band_px`（默认 4.0，findings 带 `threshold`/`threshold_source: contract|default`）；`preset_loader._DICT_OVERRIDE_KEYS["layout_checks"]` 增加 `conclusion_band_px` 受治理覆盖（契约投影经既有 profile 合并路径）；同级样式漂移改为按 `data-role`+尺寸分桶，比较 fill 与 stroke 两族。测试：`test_conclusion_band_default_and_contract_override`、`test_sibling_drift_detects_stroke_and_respects_role` |
+| K2-4 | AC-61 不符场景：尺寸超限提前返回，130MiB/21 页只报尺寸不报页数/双不可行维度 | **已修**：`check_entry_budget` 先判 case-deck 少页 `SOURCE_ENTRY_MISMATCH`，随后统一收集 `violations` + `exceeded_dimensions`（file_size_bytes/slide_count/master_count/raw_layout_count）；两入口均不可行时 `details` 不含 `suggested_entry` 且在 message 明示无入口可接受。测试：`test_over_budget_reports_both_dimensions_without_suggestion`、`test_case_deck_under_min_slides_mismatch` |
+| K2-5 | 封板证据：verification 宣称的 A8 ack、合法 recheck/缓存/CLI、COM 失败/PID/UNVERIFIED 持久化测试不存在；AC-62 映射到不含 `recheck-deck` 的旧节点测试；v7 场景证据 step_status 误记 `python_unittest`；`offline_deps_audit` 缺包静默跳过 | **已修**：补齐真实测试——`workflow._resolve_title_style_acks` 抽为可测纯函数 + A8 测试（未知 id/未 ack 全拒、全 ack 放行）；`TestRecheck` 增加合法 recheck（报告字段/`NOT_VERIFIED`/`pass_scope`/无 `delivery_eligible`/状态零写入/缓存读回）与 CLI 退出码测试（ISSUES_FOUND 与 INVALID_INPUT 均 rc=1）；`TestComBackend` 增加渲染失败落盘 UNVERIFIED（`failure_code` + `checks[]`）；节点契约测试 9 增加断言 `recheck-deck ∈ ALLOWED_COMMANDS`、SKILL.md 含 `recheck-deck`/`ack-title-style`/`alignment`（AC-62 证据覆盖）；`run_gate.py` 场景 `step_status` 对 `tests/test_v7_*` 指向 `python_pytest_v7`；verification 覆盖文字按真实测试校正；封板提交后复跑 Gate（提交态 head） |
+
+**未采纳/保留**：
+- 「每 AC 单代表用例」：`SCENARIO_EVIDENCE_MAP` 既有约定（AC-01..62 一致），代表用例仅作证据索引，全量执行由 Gate 的 `python_unittest`（96）+ `python_pytest_v7`（73）步骤承担；多 ref 证据表（AC→[refs]）记 v7.1 候选。
+- `offline_deps_audit` 对缺失 tgz 跳过：`dist/` 已 gitignore（干净克隆无离线包），保留现状；审计对已存在包逐文件 SHA-256 严格比对。

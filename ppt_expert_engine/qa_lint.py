@@ -302,6 +302,7 @@ def _check_carrier_degradation(
 
 
 _LAYOUT_DEFAULT_VERTICAL_VOID_PX = 150.0
+_LAYOUT_DEFAULT_CONCLUSION_BAND_PX = 4.0
 _STRUCTURED_CARRIERS = {"timeline", "swimlane", "matrix", "table"}
 
 
@@ -518,6 +519,12 @@ def _lint_page_layout(
     """Rule family B (yellow, non-blocking): vertical void, orphan conclusion line, sibling style drift."""
     void_threshold = float(layout_checks.get("vertical_void_px", _LAYOUT_DEFAULT_VERTICAL_VOID_PX))
     threshold_source = "contract" if "vertical_void_px" in layout_checks else "default"
+    conclusion_band = float(
+        layout_checks.get("conclusion_band_px", _LAYOUT_DEFAULT_CONCLUSION_BAND_PX)
+    )
+    conclusion_band_source = (
+        "contract" if "conclusion_band_px" in layout_checks else "default"
+    )
 
     intervals: list[tuple[float, float]] = []
     for elem in root.iter():
@@ -569,7 +576,7 @@ def _lint_page_layout(
             continue
         y = _parse_px(elem.attrib.get("y"), 0.0) or 0.0
         h = _parse_px(elem.attrib.get("height"), 0.0) or 0.0
-        band_lo, band_hi = y - 4.0, y + h + 4.0
+        band_lo, band_hi = y - conclusion_band, y + h + conclusion_band
         has_text = False
         for t in root.iter():
             if t.tag.split("}")[-1].lower() not in {"text", "tspan"}:
@@ -587,36 +594,56 @@ def _lint_page_layout(
                     "rule_id": "LAYOUT_ORPHAN_CONCLUSION_LINE",
                     "severity": "warning",
                     "message": f"Conclusion line element '{eid or role}' has no conclusion text within its band.",
-                    "threshold_source": threshold_source,
+                    "threshold": conclusion_band,
+                    "threshold_source": conclusion_band_source,
                 }
             )
+
+    def _style_value(r: Any, prop: str) -> str:
+        direct = str(r.attrib.get(prop) or "").strip().lower()
+        if direct:
+            return direct
+        style = str(r.attrib.get("style") or "")
+        for decl in style.split(";"):
+            if ":" not in decl:
+                continue
+            k, v = decl.split(":", 1)
+            if k.strip().lower() == prop:
+                return v.strip().lower()
+        return ""
 
     for parent in root.iter():
         rects = [c for c in parent if c.tag.split("}")[-1].lower() == "rect"]
         if len(rects) < 3:
             continue
-        size_groups: dict[tuple[int, int], list[Any]] = {}
+        role_groups: dict[tuple[str, int, int], list[Any]] = {}
         for r in rects:
             w = _parse_px(r.attrib.get("width"), 0.0) or 0.0
             h = _parse_px(r.attrib.get("height"), 0.0) or 0.0
-            size_groups.setdefault((round(w / 2.0), round(h / 2.0)), []).append(r)
-        for _, group in size_groups.items():
+            role = str(r.attrib.get("data-role") or "").strip().lower()
+            role_groups.setdefault((role, round(w / 2.0), round(h / 2.0)), []).append(r)
+        for (role_name, _, _), group in role_groups.items():
             if len(group) < 3:
                 continue
             fills = {
-                str(r.attrib.get("fill") or "").strip().lower()
+                _style_value(r, "fill")
                 for r in group
-                if str(r.attrib.get("fill") or "").strip().lower() not in {"", "none"}
+                if _style_value(r, "fill") not in {"", "none", "inherit"}
             }
-            if len(fills) >= 2:
+            strokes = {
+                _style_value(r, "stroke")
+                for r in group
+                if _style_value(r, "stroke") not in {"", "none", "inherit"}
+            }
+            if len(fills) >= 2 or len(strokes) >= 2:
                 findings.append(
                     {
                         "page_id": page_id,
                         "rule_id": "LAYOUT_SIBLING_STYLE_DRIFT",
                         "severity": "warning",
                         "message": (
-                            f"{len(group)} same-size sibling rects use {len(fills)} distinct fill families: "
-                            f"{sorted(fills)[:4]}."
+                            f"{len(group)} same-size sibling rects (role '{role_name or 'unassigned'}') "
+                            f"differ in fill families {sorted(fills)[:4]} / stroke families {sorted(strokes)[:4]}."
                         ),
                         "threshold_source": threshold_source,
                     }

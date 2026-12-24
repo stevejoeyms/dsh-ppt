@@ -768,6 +768,30 @@ def _title_style_warnings(
     return warnings
 
 
+def _resolve_title_style_acks(
+    title_warnings: list[dict[str, Any]],
+    ack_title_style: list[str] | None,
+) -> list[str]:
+    """Validate --ack-title-style ids against current warnings; fail-closed on unknown or unacked."""
+    acked = sorted({a.strip() for a in (ack_title_style or []) if a.strip()})
+    warning_ids = {w["warning_id"] for w in title_warnings}
+    unknown_ack = [a for a in acked if a not in warning_ids]
+    if unknown_ack:
+        raise EngineError(
+            "TITLE_STYLE_UNACKED",
+            f"Unknown --ack-title-style warning id(s): {unknown_ack}; current warnings: {sorted(warning_ids)}.",
+            {"unknown_ack_ids": unknown_ack, "title_style_warnings": title_warnings},
+        )
+    unacked = sorted(warning_ids - set(acked))
+    if unacked:
+        raise EngineError(
+            "TITLE_STYLE_UNACKED",
+            f"{len(unacked)} title style warning(s) require explicit ack via --ack-title-style: {unacked}.",
+            {"title_style_warnings": title_warnings, "required_ack_ids": unacked},
+        )
+    return acked
+
+
 def save_plan(
     workspace_root: str | Path,
     run_id: str,
@@ -842,22 +866,7 @@ def confirm_plan(
                 contract.get("contract") or {}
             ).get("title_style_rules")
         title_warnings = _title_style_warnings(plan_doc, title_overrides)
-        acked = sorted({a.strip() for a in (ack_title_style or []) if a.strip()})
-        warning_ids = {w["warning_id"] for w in title_warnings}
-        unknown_ack = [a for a in acked if a not in warning_ids]
-        if unknown_ack:
-            raise EngineError(
-                "TITLE_STYLE_UNACKED",
-                f"Unknown --ack-title-style warning id(s): {unknown_ack}; current warnings: {sorted(warning_ids)}.",
-                {"unknown_ack_ids": unknown_ack, "title_style_warnings": title_warnings},
-            )
-        unacked = sorted(warning_ids - set(acked))
-        if unacked:
-            raise EngineError(
-                "TITLE_STYLE_UNACKED",
-                f"{len(unacked)} title style warning(s) require explicit ack via --ack-title-style: {unacked}.",
-                {"title_style_warnings": title_warnings, "required_ack_ids": unacked},
-            )
+        acked = _resolve_title_style_acks(title_warnings, ack_title_style)
         title_block = (
             {
                 "rules_version": _TITLE_RULES_VERSION,

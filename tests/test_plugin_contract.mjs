@@ -271,6 +271,7 @@ test("8. ppt_expert_exec allows save-review-report and render-preview and reject
 test("9. V3 plugin contract: ALLOWED_COMMANDS, <=250 LOC, 3-way SKILL.md parity, and get-run-state fail-closed on corrupt .review JSON", async () => {
   assert.ok(plugin.ALLOWED_COMMANDS.includes("delivery-gate"));
   assert.ok(plugin.ALLOWED_COMMANDS.includes("rollback-review-patch"));
+  assert.ok(plugin.ALLOWED_COMMANDS.includes("recheck-deck"));
 
   const indexPath = path.join(repoRoot, "plugins", "ppt-expert", "index.js");
   const lines = fs.readFileSync(indexPath, "utf8").split(/\r?\n/);
@@ -283,6 +284,10 @@ test("9. V3 plugin contract: ALLOWED_COMMANDS, <=250 LOC, 3-way SKILL.md parity,
   const homeSkill = fs.readFileSync(homeSkillPath);
   assert.equal(Buffer.compare(dshSkill, pluginSkill), 0, "Expected byte-parity between .dsh and plugin SKILL.md");
   assert.equal(Buffer.compare(dshSkill, homeSkill), 0, "Expected byte-parity between .dsh and ~/.dsh SKILL.md");
+  const skillText = dshSkill.toString("utf8");
+  assert.ok(skillText.includes("recheck-deck"), "Expected read-only recheck guidance in SKILL.md");
+  assert.ok(skillText.includes("ack-title-style"), "Expected title-style ack guidance in SKILL.md");
+  assert.ok(skillText.includes("alignment"), "Expected alignment pre-stage guidance in SKILL.md");
 
   const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "ppt-expert-v3-"));
   try {

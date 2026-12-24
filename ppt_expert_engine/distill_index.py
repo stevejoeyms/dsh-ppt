@@ -575,13 +575,17 @@ def index_pages(
             fp_input = f"{job_salt}|{page_id}|{geometry_signature}|{'|'.join(raw_text_chunks)}"
             content_fingerprint = hashlib.sha256(fp_input.encode("utf-8")).hexdigest()
 
-            # Text-aware duplicate signature: only short pure-digit chunks (page
-            # numbers, <= 3 digits) are masked as "#"; longer numeric chunks
-            # (years like "2024"/"2025", money amounts) stay literal so pages
+            # Text-aware duplicate signature: only a pure-digit chunk equal to this
+            # page's own page number (the printed page label) is masked as "#";
+            # every other number (years, money, stage counts) stays literal so pages
             # differing only in such numbers are NOT treated as duplicates.
             norm_chunks = [
                 "#"
-                if (chunk.strip().isdigit() and len(chunk.strip()) <= 3)
+                if (
+                    chunk.strip().isdigit()
+                    and len(chunk.strip()) <= 4
+                    and int(chunk.strip()) == int(page_number)
+                )
                 else " ".join(chunk.strip().lower().split())
                 for chunk in raw_text_chunks
             ]

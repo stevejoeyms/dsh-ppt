@@ -87,13 +87,6 @@ def check_entry_budget(
     """Enforce explicit entry budget policy without implicit fallback between standard and case-deck."""
     policy = get_budget_policy(entry)
 
-    if file_size_bytes > policy.max_bytes:
-        raise EngineError(
-            "SOURCE_BUDGET_EXCEEDED",
-            f"Source PPTX size {file_size_bytes} bytes exceeds 128 MiB limit ({policy.max_bytes} bytes).",
-            {"entry": entry, "file_size_bytes": file_size_bytes, "max_bytes": policy.max_bytes},
-        )
-
     if entry == "case-deck" and slide_count < policy.min_slides:
         raise EngineError(
             "SOURCE_ENTRY_MISMATCH",
@@ -107,27 +100,50 @@ def check_entry_budget(
         )
 
     violations: list[str] = []
+    exceeded_dimensions: list[dict[str, Any]] = []
+    if file_size_bytes > policy.max_bytes:
+        violations.append(f"file_size_bytes={file_size_bytes} > {policy.max_bytes}")
+        exceeded_dimensions.append(
+            {"dimension": "file_size_bytes", "actual": file_size_bytes, "limit": policy.max_bytes}
+        )
     if policy.max_slides is not None and slide_count > policy.max_slides:
         violations.append(f"slide_count={slide_count} > {policy.max_slides}")
+        exceeded_dimensions.append(
+            {"dimension": "slide_count", "actual": slide_count, "limit": policy.max_slides}
+        )
     if policy.max_masters is not None and master_count > policy.max_masters:
         violations.append(f"master_count={master_count} > {policy.max_masters}")
+        exceeded_dimensions.append(
+            {"dimension": "master_count", "actual": master_count, "limit": policy.max_masters}
+        )
     if policy.max_raw_layouts is not None and raw_layout_count > policy.max_raw_layouts:
         violations.append(f"raw_layout_count={raw_layout_count} > {policy.max_raw_layouts}")
+        exceeded_dimensions.append(
+            {
+                "dimension": "raw_layout_count",
+                "actual": raw_layout_count,
+                "limit": policy.max_raw_layouts,
+            }
+        )
 
     if violations:
         details: dict[str, Any] = {
             "entry": entry,
             "file_size_bytes": file_size_bytes,
+            "max_bytes": policy.max_bytes,
             "slide_count": slide_count,
             "master_count": master_count,
             "raw_layout_count": raw_layout_count,
             "violations": violations,
+            "exceeded_dimensions": exceeded_dimensions,
         }
         message = f"Source PPTX exceeds {entry} distillation budget: {'; '.join(violations)}."
         suggestion = _suggest_feasible_entry(entry, file_size_bytes, slide_count)
         if suggestion is not None:
             details.update(suggestion)
             message += f" Feasible alternative: rerun with --entry {suggestion['suggested_entry']}."
+        else:
+            message += " No entry channel can accept this source: both standard and case-deck limits are exceeded."
         raise EngineError("SOURCE_BUDGET_EXCEEDED", message, details)
 
     warnings: list[dict[str, str]] = []

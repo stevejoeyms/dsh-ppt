@@ -6,6 +6,8 @@ import base64
 import json
 
 import pytest
+from pptx import Presentation
+from pptx.util import Inches
 
 from ppt_expert_engine.distill_catalog import (
     NEAR_DUPLICATE_PROBE_THRESHOLD,
@@ -13,6 +15,7 @@ from ppt_expert_engine.distill_catalog import (
     _tolerant_matched_count,
 )
 from ppt_expert_engine.distill_geometry import check_entry_budget
+from ppt_expert_engine.distill_index import index_pages
 from ppt_expert_engine.distill_preview import (
     build_mode_review_manifest,
     build_preview_deck,
@@ -40,6 +43,60 @@ class TestEntryRoutingGuidance:
         with pytest.raises(EngineError) as exc:
             check_entry_budget("standard", 200 * 1024 * 1024, 5, 1, 5)
         assert "suggested_entry" not in exc.value.detail
+
+    def test_over_budget_reports_both_dimensions_without_suggestion(self):
+        with pytest.raises(EngineError) as exc:
+            check_entry_budget("standard", 200 * 1024 * 1024, 25, 1, 5)
+        detail = exc.value.detail
+        dims = {d["dimension"] for d in detail["exceeded_dimensions"]}
+        assert {"file_size_bytes", "slide_count"} <= dims
+        assert "suggested_entry" not in detail
+        assert "file_size_bytes" in exc.value.message and "slide_count" in exc.value.message
+
+    def test_case_deck_under_min_slides_mismatch(self):
+        with pytest.raises(EngineError) as exc:
+            check_entry_budget("case-deck", 1024, 20, 1, 5)
+        assert exc.value.code == "SOURCE_ENTRY_MISMATCH"
+
+
+def _make_signature_deck(path, texts_per_slide):
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    layout = prs.slide_layouts[6]
+    for texts in texts_per_slide:
+        slide = prs.slides.add_slide(layout)
+        top = 1
+        for t in texts:
+            tb = slide.shapes.add_textbox(Inches(1), Inches(top), Inches(4), Inches(0.5))
+            tb.text_frame.text = t
+            top += 1
+    prs.save(str(path))
+    return path
+
+
+class TestTextSignatureMasking:
+    def test_page_number_label_equal_to_page_number_is_masked(self, tmp_path):
+        deck = _make_signature_deck(
+            tmp_path / "labels.pptx", [["AGENDA ITEM ONE", "1"], ["AGENDA ITEM ONE", "2"]]
+        )
+        pages = index_pages(deck, "salt")["pages"]
+        assert pages[0]["text_signature"] is not None
+        assert pages[0]["text_signature"] == pages[1]["text_signature"]
+
+    def test_years_stay_literal_so_pages_differing_in_year_do_not_merge(self, tmp_path):
+        deck = _make_signature_deck(
+            tmp_path / "years.pptx", [["BUDGET PLAN 2024"], ["BUDGET PLAN 2025"]]
+        )
+        pages = index_pages(deck, "salt")["pages"]
+        assert pages[0]["text_signature"] != pages[1]["text_signature"]
+
+    def test_non_page_number_body_digits_stay_literal(self, tmp_path):
+        deck = _make_signature_deck(
+            tmp_path / "stages.pptx", [["STAGE NOTE", "3"], ["STAGE NOTE", "4"]]
+        )
+        pages = index_pages(deck, "salt")["pages"]
+        assert pages[0]["text_signature"] != pages[1]["text_signature"]
 
 
 class TestTolerantClustering:

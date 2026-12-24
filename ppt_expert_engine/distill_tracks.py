@@ -142,8 +142,13 @@ def materialize_variants(
         track, reason = _classify_variant_track(variant, features, c_entry)
         svg_path = svg_by_variant.get(vid, "")
 
+        probe: bool | None = None
         if track == "A":
-            probe = _shape_level_editable(backing_pptx, pos + 1)
+            try:
+                source_page_number = int(variant.get("page_number"))
+            except (TypeError, ValueError):
+                source_page_number = pos + 1
+            probe = _shape_level_editable(backing_pptx, source_page_number)
             if probe is False:
                 track = "B"
                 reason = f"shape_level_uneditable:{reason}"
@@ -159,7 +164,7 @@ def materialize_variants(
                     f"Track A variant '{vid}' lacks editable PPTX/shell backing.",
                     {"variant_id": vid, "expression_id": eid},
                 )
-            editability_verified = True
+            editability_verified = probe is True
             track_a_count += 1
         else:
             editability_verified = False
@@ -199,10 +204,25 @@ def assert_editable_variant(
     for entry in track_manifest.get("variants", []):
         if entry.get("expression_id") == expression_id and entry.get("variant_id") == variant_id:
             if entry.get("track") == "B" or not entry.get("editability_verified", False):
+                if entry.get("track") == "A":
+                    message = (
+                        f"Variant '{variant_id}' (expression '{expression_id}') is Track A but shape-level "
+                        "editability was NOT verified and cannot be compiled."
+                    )
+                else:
+                    message = (
+                        f"Variant '{variant_id}' (expression '{expression_id}') is Track B reference-only "
+                        "and cannot be compiled."
+                    )
                 raise EngineError(
                     "REFERENCE_ONLY_VARIANT",
-                    f"Variant '{variant_id}' (expression '{expression_id}') is Track B reference-only and cannot be compiled.",
-                    {"expression_id": expression_id, "variant_id": variant_id, "track": entry.get("track")},
+                    message,
+                    {
+                        "expression_id": expression_id,
+                        "variant_id": variant_id,
+                        "track": entry.get("track"),
+                        "editability_verified": bool(entry.get("editability_verified", False)),
+                    },
                 )
             return entry
 

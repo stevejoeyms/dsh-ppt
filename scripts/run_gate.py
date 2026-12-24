@@ -339,7 +339,9 @@ def main(argv: list[str] | None = None) -> int:
             "status": scenarios[sc],
             "test": tref,
             "step_status": step_map.get(
-                "node_plugin_contract" if tref.startswith("tests/test_plugin_contract.mjs::") else "python_unittest",
+                "node_plugin_contract"
+                if tref.startswith("tests/test_plugin_contract.mjs::")
+                else ("python_pytest_v7" if tref.startswith("tests/test_v7_") else "python_unittest"),
                 "UNKNOWN",
             ),
         }

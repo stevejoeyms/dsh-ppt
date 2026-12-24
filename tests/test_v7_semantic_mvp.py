@@ -2,18 +2,47 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import io
 import json
 import sys
+from pathlib import Path
+from unittest import mock
 
 import pytest
+from pptx import Presentation
+from pptx.util import Inches
 
-from ppt_expert_engine import render_preview
+from ppt_expert_engine import distill_tracks, render_preview
+from ppt_expert_engine.cli import main as cli_main
 from ppt_expert_engine.distill_tracks import _classify_variant_track, _shape_level_editable
+from ppt_expert_engine.errors import EngineError
 from ppt_expert_engine.qa_lint import _fact_canonical_values, _norm_binding_value, lint_pre_svgs
 from ppt_expert_engine.recheck import recheck_deck
-from ppt_expert_engine.workflow import _title_style_warnings
+from ppt_expert_engine.workflow import _resolve_title_style_acks, _title_style_warnings
 
 SVG_NS = 'xmlns="http://www.w3.org/2000/svg"'
+ABSTRACT_TITLES = [
+    "交付机制", "协作机制", "治理范围", "数据范围", "系统类型", "能力类型",
+    "演进变化", "组织变化", "设计思路", "实施思路", "职责边界", "权限边界",
+]
+
+
+def _make_pptx_deck(path, texts_per_slide):
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    layout = prs.slide_layouts[6]
+    for texts in texts_per_slide:
+        slide = prs.slides.add_slide(layout)
+        top = 1
+        for t in texts:
+            tb = slide.shapes.add_textbox(Inches(1), Inches(top), Inches(4), Inches(0.5))
+            tb.text_frame.text = t
+            top += 1
+    prs.save(str(path))
+    return path
 
 TIMING_FB = {
     "facts": [
@@ -202,6 +231,54 @@ class TestLayoutFamily:
         assert dups[0]["severity"] == "warning"
         assert res["ok"] is True
 
+    def test_conclusion_band_default_and_contract_override(self, tmp_path):
+        rdir = tmp_path / "run1"
+        (rdir / "pages" / "s01").mkdir(parents=True)
+        body = (
+            '<rect data-role="conclusion_line" x="10" y="100" width="400" height="20"/>'
+            '<text x="10" y="127">结论句</text>'
+        )
+        _write_svg(rdir / "pages/s01/slide.svg", body)
+        svg = rdir / "pages/s01/slide.svg"
+        res = lint_pre_svgs([svg], {}, run_vendor_checker=False)
+        orphan = [f for f in res["findings"] if f["rule_id"] == "LAYOUT_ORPHAN_CONCLUSION_LINE"]
+        assert len(orphan) == 1
+        assert orphan[0]["threshold"] == 4.0
+        assert orphan[0]["threshold_source"] == "default"
+        res_contract = lint_pre_svgs(
+            [svg], {"layout_checks": {"conclusion_band_px": 10}}, run_vendor_checker=False
+        )
+        assert not [
+            f for f in res_contract["findings"] if f["rule_id"] == "LAYOUT_ORPHAN_CONCLUSION_LINE"
+        ]
+
+    def test_sibling_drift_detects_stroke_and_respects_role(self, tmp_path):
+        rdir = tmp_path / "run1"
+        (rdir / "pages" / "s01").mkdir(parents=True)
+        drift_rects = "".join(
+            f'<rect data-role="step" x="{i * 50}" y="100" width="40" height="40" fill="#111111" '
+            f'stroke="{"#999999" if i == 4 else "#111111"}"/>'
+            for i in range(5)
+        )
+        _write_svg(rdir / "pages/s01/slide.svg", drift_rects)
+        res = lint_pre_svgs([rdir / "pages/s01/slide.svg"], {}, run_vendor_checker=False)
+        drift = [f for f in res["findings"] if f["rule_id"] == "LAYOUT_SIBLING_STYLE_DRIFT"]
+        assert len(drift) == 1
+        assert drift[0]["severity"] == "warning"
+
+        role_rects = "".join(
+            f'<rect data-role="card" x="{i * 50}" y="100" width="40" height="40" fill="#111111"/>'
+            for i in range(3)
+        ) + "".join(
+            f'<rect data-role="badge" x="{i * 50}" y="300" width="40" height="40" fill="#222222"/>'
+            for i in range(3)
+        )
+        _write_svg(rdir / "pages/s01/slide.svg", role_rects)
+        res_roles = lint_pre_svgs([rdir / "pages/s01/slide.svg"], {}, run_vendor_checker=False)
+        assert not [
+            f for f in res_roles["findings"] if f["rule_id"] == "LAYOUT_SIBLING_STYLE_DRIFT"
+        ]
+
 
 class TestTitleStyleGate:
     def test_abstract_noun_titles_flagged(self):
@@ -230,6 +307,26 @@ class TestTitleStyleGate:
         plan = {"slides": [{"slide_id": "s01", "title": "机制"}]}
         assert _title_style_warnings(plan) == []
 
+    def test_ack_validation_a8_unknown_and_unacked(self):
+        plan = {
+            "slides": [
+                {"slide_id": f"s{i:02d}", "title": t} for i, t in enumerate(ABSTRACT_TITLES)
+            ]
+        }
+        warnings = _title_style_warnings(plan)
+        assert warnings
+        with pytest.raises(EngineError) as ctx_unknown:
+            _resolve_title_style_acks(warnings, ["TITLE_STYLE_NOPE"])
+        assert ctx_unknown.value.code == "TITLE_STYLE_UNACKED"
+        assert ctx_unknown.value.detail["unknown_ack_ids"] == ["TITLE_STYLE_NOPE"]
+        with pytest.raises(EngineError) as ctx_unacked:
+            _resolve_title_style_acks(warnings, [])
+        assert ctx_unacked.value.code == "TITLE_STYLE_UNACKED"
+        assert ctx_unacked.value.detail["required_ack_ids"]
+        ids = sorted({w["warning_id"] for w in warnings})
+        assert _resolve_title_style_acks(warnings, ids) == ids
+        assert _resolve_title_style_acks([], None) == []
+
 
 class TestRecheck:
     def test_invalid_extension_zero_writes(self, tmp_path):
@@ -251,6 +348,65 @@ class TestRecheck:
         res = recheck_deck(ws, "run1", outside)
         assert res["recheck_verdict"] == "INVALID_INPUT"
         assert not (ws / ".ppt-expert" / "runs" / "run1" / ".review").exists()
+
+    def test_legal_recheck_report_cached_and_zero_state_write(self, tmp_path):
+        ws = tmp_path / "ws"
+        rdir = ws / ".ppt-expert" / "runs" / "run1"
+        rdir.mkdir(parents=True)
+        state_path = rdir / "run_state.json"
+        state_path.write_text('{"stage": "delivered"}', encoding="utf-8")
+        state_before = state_path.read_bytes()
+        deck = _make_pptx_deck(ws / "deck.pptx", [["Hello Title"]])
+        res = recheck_deck(ws, "run1", deck)
+        assert res["recheck_verdict"] == "ISSUES_FOUND"
+        assert res["ok"] is False
+        report = json.loads(Path(res["recheck_report"]).read_text(encoding="utf-8"))
+        assert report["recheck_verdict"] == "ISSUES_FOUND"
+        assert report["semantic_bindings"] == "NOT_VERIFIED"
+        assert report["pass_scope"] == "structure_and_post_gate_only"
+        assert "delivery_eligible" not in report
+        assert state_path.read_bytes() == state_before
+        cached = recheck_deck(ws, "run1", deck)
+        assert cached.get("cached") is True
+        assert cached["recheck_verdict"] == "ISSUES_FOUND"
+        assert cached["ok"] is False
+
+    def test_cli_exit_code_nonzero_for_issues_and_invalid(self, tmp_path):
+        ws = tmp_path / "ws"
+        (ws / ".ppt-expert" / "runs" / "run1").mkdir(parents=True)
+        deck = _make_pptx_deck(ws / "deck.pptx", [["Hello Title"]])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_main(
+                [
+                    "recheck-deck",
+                    "--workspace",
+                    str(ws),
+                    "--run-id",
+                    "run1",
+                    "--pptx",
+                    str(deck),
+                ]
+            )
+        assert rc == 1
+        assert "ISSUES_FOUND" in buf.getvalue()
+        bad = ws / "deck.pptm"
+        bad.write_bytes(b"x")
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            rc2 = cli_main(
+                [
+                    "recheck-deck",
+                    "--workspace",
+                    str(ws),
+                    "--run-id",
+                    "run1",
+                    "--pptx",
+                    str(bad),
+                ]
+            )
+        assert rc2 == 1
+        assert "INVALID_INPUT" in buf2.getvalue()
 
 
 class TestTextHardSplit:
@@ -323,6 +479,45 @@ class TestTrackForceAndShapeProbe:
         assert _shape_level_editable(None, 1) is None
         assert _shape_level_editable("/nonexistent/deck.pptx", 1) is None
 
+    def test_materialize_probe_uses_source_page_and_none_is_not_verified(self, tmp_path):
+        backing = tmp_path / "sanitized.pptx"
+        backing.write_bytes(b"placeholder")
+        modes = [
+            {"expression_id": f"e{i}", "expression_features": {"primary_visual_carrier": "diagram_connector", "chart_or_table_subtype": "none"}, "risk_flags": []}
+            for i in (1, 2, 3)
+        ]
+        s2 = {
+            "expression_modes": modes,
+            "selected_variants": [
+                {"variant_id": "v1", "expression_id": "e1", "page_id": "p_0007", "page_number": 7},
+                {"variant_id": "v2", "expression_id": "e2", "page_id": "p_0009", "page_number": 9},
+                {"variant_id": "v3", "expression_id": "e3", "page_id": "p_0003", "page_number": 3},
+            ],
+        }
+        s3 = {"s3_sha256": "abc", "cleaning_checklist": {}}
+        sanitized = {"sanitized_pptx": str(backing), "representative_svgs": []}
+        calls = []
+        answers = {7: True, 9: None, 3: False}
+
+        def fake_probe(path, number):
+            calls.append(number)
+            return answers.get(number)
+
+        with mock.patch.object(distill_tracks, "_shape_level_editable", side_effect=fake_probe):
+            manifest = distill_tracks.materialize_variants(s2, s3, sanitized, tmp_path / "tracks")
+        assert calls == [7, 9, 3]
+        by_id = {v["variant_id"]: v for v in manifest["variants"]}
+        assert by_id["v1"]["track"] == "A" and by_id["v1"]["editability_verified"] is True
+        assert "+shape_level_verified" in by_id["v1"]["classification_reason"]
+        assert by_id["v2"]["track"] == "A" and by_id["v2"]["editability_verified"] is False
+        assert "+shape_level_unverified" in by_id["v2"]["classification_reason"]
+        assert by_id["v3"]["track"] == "B"
+        assert by_id["v3"]["classification_reason"].startswith("shape_level_uneditable:")
+        with pytest.raises(EngineError) as ctx:
+            distill_tracks.assert_editable_variant(manifest, "e2", "v2")
+        assert ctx.value.code == "REFERENCE_ONLY_VARIANT"
+        assert ctx.value.detail["editability_verified"] is False
+
 
 class TestComBackend:
     def test_registry_order_libreoffice_first(self):
@@ -354,3 +549,59 @@ class TestComBackend:
     def test_powerpnt_registry_empty_off_win32(self):
         if sys.platform != "win32":
             assert render_preview._powerpnt_pids() == set()
+
+    def test_failed_render_persists_unverified_report_with_checks(self, tmp_path):
+        ws = tmp_path.resolve()
+        rdir = ws / ".ppt-expert" / "runs" / "run1"
+        rdir.mkdir(parents=True)
+        deck = _make_pptx_deck(ws / "deck.pptx", [["Hello"]])
+        sha = hashlib.sha256(deck.read_bytes()).hexdigest()
+        (rdir / "run_state.json").write_text(json.dumps({"revision": 1}), encoding="utf-8")
+        (rdir / "build_manifest.json").write_text(
+            json.dumps(
+                {
+                    "revision": 1,
+                    "stale": False,
+                    "export_path": str(deck),
+                    "export_sha256": sha,
+                    "ordered_slides": [{"slide_id": "s01"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        class FailingRenderer:
+            backend_id = "powerpoint_com"
+
+            def probe(self):
+                return "ok"
+
+            def render(self, src, out_dir, dpi=150, timeout_sec=120):
+                raise EngineError(
+                    "RENDERER_UNAVAILABLE",
+                    "COM export failed",
+                    {
+                        "checks": [
+                            {
+                                "check": "com_page_export",
+                                "page": "1",
+                                "ok": False,
+                                "error": "HRESULT 0x80004005",
+                            }
+                        ]
+                    },
+                )
+
+        with mock.patch.object(render_preview, "resolve_renderer", return_value=FailingRenderer()):
+            with pytest.raises(EngineError) as ctx:
+                render_preview.render_pptx_preview(
+                    run_id="run1", workspace_root=ws, required=True
+                )
+        assert ctx.value.code == "RENDERER_UNAVAILABLE"
+        report = json.loads((rdir / "render_report.json").read_text(encoding="utf-8"))
+        assert report["status"] == "UNVERIFIED"
+        assert report["visual_verified"] is False
+        assert report["delivery_eligible"] is False
+        assert report["failure_code"] == "RENDERER_UNAVAILABLE"
+        assert report["checks"][0]["check"] == "com_page_export"
+        assert report["checks"][0]["ok"] is False
