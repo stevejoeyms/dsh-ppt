@@ -20,6 +20,26 @@ TRIAGE_V1_POLICY = "TRIAGE_V1_POLICY"
 
 _LOGICAL_W = 1920.0
 _LOGICAL_H = 1080.0
+_PAGE_LABEL_ROLES = frozenset({"sldnum", "ftr", "dt"})
+
+
+def _is_page_label_chunk(chunk: str, obj: dict[str, Any]) -> bool:
+    """True when a short pure-digit run is a printed page label (footer/slide-number shape or bottom strip)."""
+    text = chunk.strip()
+    if not (text.isdigit() and len(text) <= 4):
+        return False
+    role = str(obj.get("role") or "").strip().lower()
+    if role in _PAGE_LABEL_ROLES:
+        return True
+    bbox = obj.get("bbox") or [0, 0, 0, 0]
+    try:
+        y_top = float(bbox[1])
+        height = float(bbox[3])
+    except (TypeError, ValueError):
+        return False
+    if height <= 0 or height > _LOGICAL_H * 0.12:
+        return False
+    return y_top >= _LOGICAL_H * 0.85
 _ASPECT_16_9 = 16.0 / 9.0
 _ASPECT_TOLERANCE = 0.03
 
@@ -533,6 +553,7 @@ def index_pages(
                 page_risks.append("embedded_workbook")
 
             raw_text_chunks: list[str] = []
+            raw_text_objects: list[tuple[str, dict[str, Any]]] = []
             layout_phs = layout_cache[layout_part]["placeholders"] if layout_part else None
             master_phs = master_ph_cache.get(master_part) if master_part else None
             sp_tree = _find_first(slide_root, "spTree")
@@ -552,6 +573,7 @@ def index_pages(
                         objects.append(obj)
                         if raw_txt:
                             raw_text_chunks.append(raw_txt)
+                            raw_text_objects.append((raw_txt, obj))
                         for rf in obj["risk_flags"]:
                             if rf not in page_risks:
                                 page_risks.append(rf)
@@ -575,19 +597,15 @@ def index_pages(
             fp_input = f"{job_salt}|{page_id}|{geometry_signature}|{'|'.join(raw_text_chunks)}"
             content_fingerprint = hashlib.sha256(fp_input.encode("utf-8")).hexdigest()
 
-            # Text-aware duplicate signature: only a pure-digit chunk equal to this
-            # page's own page number (the printed page label) is masked as "#";
-            # every other number (years, money, stage counts) stays literal so pages
-            # differing only in such numbers are NOT treated as duplicates.
+            # Text-aware duplicate signature: only a short pure-digit chunk that
+            # belongs to a footer/slide-number shape or sits in the bottom edge strip
+            # of the page is masked as "#"; body digits (years, money, stage counts,
+            # or even a number equal to the page index) stay literal.
             norm_chunks = [
                 "#"
-                if (
-                    chunk.strip().isdigit()
-                    and len(chunk.strip()) <= 4
-                    and int(chunk.strip()) == int(page_number)
-                )
+                if _is_page_label_chunk(chunk, obj)
                 else " ".join(chunk.strip().lower().split())
-                for chunk in raw_text_chunks
+                for chunk, obj in raw_text_objects
             ]
             norm_text = "|".join(c for c in norm_chunks if c)
             text_signature = (

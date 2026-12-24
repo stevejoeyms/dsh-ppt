@@ -122,9 +122,80 @@ def _vertical_void_findings(prs: Any) -> list[dict[str, Any]]:
     return findings
 
 
+def _shape_style_families(shape: Any) -> tuple[str | None, str | None]:
+    fill_family: str | None = None
+    stroke_family: str | None = None
+    try:
+        fill = shape.fill
+        ftype = fill.type
+        if ftype is not None:
+            try:
+                fill_family = f"solid:{fill.fore_color.rgb}"
+            except Exception:
+                fill_family = f"type:{ftype}"
+    except Exception:
+        fill_family = None
+    try:
+        line = shape.line
+        try:
+            stroke_family = f"solid:{line.color.rgb}"
+        except Exception:
+            width = line.width
+            stroke_family = None if width in (None, 0) else f"line:{width}"
+    except Exception:
+        stroke_family = None
+    return fill_family, stroke_family
+
+
+def _sibling_style_drift_findings(prs: Any) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    for idx, slide in enumerate(prs.slides):
+        groups: dict[tuple[int, int, str], list[Any]] = {}
+        for shape in slide.shapes:
+            w = getattr(shape, "width", None)
+            h = getattr(shape, "height", None)
+            if not w or not h:
+                continue
+            try:
+                stype = str(shape.shape_type)
+            except Exception:
+                stype = "unknown"
+            groups.setdefault((int(w), int(h), stype), []).append(shape)
+        for _, group in groups.items():
+            if len(group) < 3:
+                continue
+            fills: set[str] = set()
+            strokes: set[str] = set()
+            for sh in group:
+                fill_family, stroke_family = _shape_style_families(sh)
+                if fill_family:
+                    fills.add(fill_family)
+                if stroke_family:
+                    strokes.add(stroke_family)
+            if len(fills) >= 2 or len(strokes) >= 2:
+                findings.append(
+                    {
+                        "rule_id": "LAYOUT_SIBLING_STYLE_DRIFT",
+                        "severity": "warning",
+                        "page": idx + 1,
+                        "fills": sorted(fills)[:4],
+                        "strokes": sorted(strokes)[:4],
+                        "message": (
+                            f"Slide {idx + 1}: {len(group)} same-size sibling shapes differ in "
+                            f"fill/stroke families (fills={sorted(fills)[:4]}, strokes={sorted(strokes)[:4]})."
+                        ),
+                    }
+                )
+    return findings
+
+
 def _structural_layout_findings(pptx: Path) -> list[dict[str, Any]]:
     prs = Presentation(str(pptx))
-    return _duplicate_title_findings_from_prs(prs) + _vertical_void_findings(prs)
+    return (
+        _duplicate_title_findings_from_prs(prs)
+        + _vertical_void_findings(prs)
+        + _sibling_style_drift_findings(prs)
+    )
 
 
 def recheck_deck(workspace_root: str | Path, run_id: str, pptx_path: str | Path) -> dict[str, Any]:

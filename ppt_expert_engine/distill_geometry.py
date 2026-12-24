@@ -174,73 +174,41 @@ def check_entry_budget(
 
 
 def check_source_budget(src_path: Path, prs: Presentation | None = None) -> dict[str, Any]:
-    """Enforce input budget limits before invoking ppt-master."""
+    """Enforce input budget limits before invoking ppt-master (all exceeded dimensions reported together)."""
     if not src_path.exists() or not src_path.is_file():
         raise EngineError("DISTILL_FAILED", f"Source PPTX not found: {src_path}")
 
     file_size_bytes = src_path.stat().st_size
-    if file_size_bytes > MAX_SOURCE_BYTES:
-        raise EngineError(
-            "SOURCE_BUDGET_EXCEEDED",
-            f"Source PPTX size {file_size_bytes} bytes exceeds 128 MiB limit ({MAX_SOURCE_BYTES} bytes).",
-            {"file_size_bytes": file_size_bytes, "max_bytes": MAX_SOURCE_BYTES},
-        )
-
     if prs is None:
         try:
             prs = Presentation(str(src_path))
         except Exception as exc:
+            if file_size_bytes > MAX_SOURCE_BYTES:
+                violation = f"file_size_bytes={file_size_bytes} > {MAX_SOURCE_BYTES}"
+                raise EngineError(
+                    "SOURCE_BUDGET_EXCEEDED",
+                    f"Source PPTX exceeds standard distillation budget: {violation}. "
+                    "No entry channel can accept this source: both standard and case-deck size limits are exceeded.",
+                    {
+                        "entry": "standard",
+                        "file_size_bytes": file_size_bytes,
+                        "max_bytes": MAX_SOURCE_BYTES,
+                        "violations": [violation],
+                        "exceeded_dimensions": [
+                            {
+                                "dimension": "file_size_bytes",
+                                "actual": file_size_bytes,
+                                "limit": MAX_SOURCE_BYTES,
+                            }
+                        ],
+                    },
+                )
             raise EngineError("DISTILL_FAILED", f"Cannot open PPTX via python-pptx: {exc}") from exc
 
     slide_count = len(prs.slides)
     master_count = len(prs.slide_masters)
     raw_layout_count = sum(len(m.slide_layouts) for m in prs.slide_masters)
-
-    violations: list[str] = []
-    if slide_count > MAX_SLIDE_COUNT:
-        violations.append(f"slide_count={slide_count} > {MAX_SLIDE_COUNT}")
-    if master_count > MAX_MASTER_COUNT:
-        violations.append(f"master_count={master_count} > {MAX_MASTER_COUNT}")
-    if raw_layout_count > MAX_RAW_LAYOUT_COUNT:
-        violations.append(f"raw_layout_count={raw_layout_count} > {MAX_RAW_LAYOUT_COUNT}")
-
-    if violations:
-        raise EngineError(
-            "SOURCE_BUDGET_EXCEEDED",
-            f"Source PPTX exceeds distillation budget: {'; '.join(violations)}.",
-            {
-                "file_size_bytes": file_size_bytes,
-                "slide_count": slide_count,
-                "master_count": master_count,
-                "raw_layout_count": raw_layout_count,
-                "violations": violations,
-            },
-        )
-
-    warnings: list[dict[str, str]] = []
-    if slide_count >= WARN_SLIDE_COUNT_THRESHOLD:
-        warnings.append(
-            {
-                "code": "SOURCE_SLIDE_COUNT_HIGH",
-                "message": f"Source has {slide_count} slides (recommended <= 15, hard limit {MAX_SLIDE_COUNT}).",
-            }
-        )
-    if master_count > 1:
-        warnings.append(
-            {
-                "code": "SOURCE_MULTI_MASTER",
-                "message": f"Source has {master_count} slide masters; cross-master geometry deduplication applied.",
-            }
-        )
-
-    return {
-        "ok": True,
-        "file_size_bytes": file_size_bytes,
-        "slide_count": slide_count,
-        "master_count": master_count,
-        "raw_layout_count": raw_layout_count,
-        "warnings": warnings,
-    }
+    return check_entry_budget("standard", file_size_bytes, slide_count, master_count, raw_layout_count)
 
 
 def map_pattern_for_layout(layout_name: str, roles: list[str]) -> tuple[str, str]:

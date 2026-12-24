@@ -60,3 +60,20 @@
 **未采纳/保留**：
 - 「每 AC 单代表用例」：`SCENARIO_EVIDENCE_MAP` 既有约定（AC-01..62 一致），代表用例仅作证据索引，全量执行由 Gate 的 `python_unittest`（96）+ `python_pytest_v7`（73）步骤承担；多 ref 证据表（AC→[refs]）记 v7.1 候选。
 - `offline_deps_audit` 对缺失 tgz 跳过：`dist/` 已 gitignore（干净克隆无离线包），保留现状；审计对已存在包逐文件 SHA-256 严格比对。
+
+## 封板复核 round 3（Kimi k3.1-pro，round-2 修复提交 bcf4a4e 后）
+
+第三轮复核仍判「需返工」，逐项处置：
+
+| # | 复核意见 | 处置 |
+|---|---|---|
+| K3-1 | 真实 preflight（`distill.py` 体积预检 / `check_source_budget`）仍尺寸超限提前返回，130MiB/21 页缺页数维度 | **已修**：`distill_template` 体积超限分支改用 zip 目录计数 slide（不调用 `Presentation`，兼容既有「大文件不打开」测试）并将 `slide_count` 维度与 `exceeded_dimensions` 一并填入；`check_source_budget` 改为委托 `check_entry_budget("standard", ...)`，超限时同时列明全部维度与 `exceeded_dimensions`，两入口不可行时无 suggestion。测试：`test_check_source_budget_reports_size_and_slide_dimensions` |
+| K3-2 | 掩码按「等于本页页码」仍有正文同值反例（第 3/4 页正文「3」/「4」被掩码） | **已修**：掩码改为按形状来源判定——仅 `role ∈ {sldNum, ftr, dt}` 或位于页面底部边带（bbox y_top ≥ 85% 页高且高度 ≤ 12%）的短纯数字 chunk 掩码为 `#`；正文任意数字（含恰好等于页码者）保留字面。测试：`test_page_number_label_at_page_bottom_is_masked`、`test_body_digits_stay_literal_even_when_equal_to_page_number`、年份反例 |
+| K3-3 | plan `fact_refs[]` 未校验（AC-53 声明侧） | **已修**：`qa_lint` pre 读取 `storyline_plan.json` 每页 `fact_refs[]`（字符串或 `{fact_id}` 对象），任一 id 不在已确认 `fact_base.json` 中即以红 `UNKNOWN_FACT_REF` 阻断。测试：`test_plan_fact_refs_unknown_id_blocks` |
+| K3-4 | `confirm-template` 前审阅流程未消费 `mode_review_manifest.json`（AC-60） | **已修（流程侧）**：SKILL.md 步骤 1 明确 case-deck/analysis（M1）蒸馏产出的 `mode_review_manifest.json` 为确认前必须消费的逐模式复核清单（聚类仅用于缩小复核范围）；机器侧将清单摘要写入确认回执留待 v7.1（记录为延期项） |
+| K3-5 | SKILL.md 对齐段缺「四表」与「退出条件」（AC-62） | **已修**：步骤 2 补齐四表（实体表 entity、时点表 timing、对齐结论表 alignment[]、禁语表 never[]）与退出条件（七必问全部有结论、无 `confidence: low`、四表固化进 `fact_base.json` 且 `confirm-fact-base` 通过，未满足不得 save-plan）；三副本同步 md5 一致 |
+| K3-6 | 节点契约测试未测合法/越界 recheck（AC-62） | **已修**：节点测试 9 增加插件层 `recheck-deck` 无效输入（`.pptm` → `INVALID_INPUT` 且不创建 recheck 目录）与越界路径（`INVALID_INPUT`/`INVALID_PATH`）断言；合法 recheck 报告/缓存/零写入由 pytest `TestRecheck` 覆盖 |
+| K3-7 | recheck 仅查两类版式（AC-56） | **已修**：新增 `_sibling_style_drift_findings`（同尺寸同类型 ≥3 形状按 fill/stroke 族比较），报告 layout_findings 现覆盖重复标题、结构竖向空洞、同级样式漂移三类；结论线角色语义不可从 PPTX 读回，记入已知边界。测试：`test_recheck_detects_sibling_style_drift` |
+| K3-8 | COM 不可用错误码不符 `RENDERER_UNAVAILABLE`（AC-57） | **已修**：COM 后端零导出（无 PNG 且 rc≠0/逐页失败）改抛 `RENDERER_UNAVAILABLE`（detail 含 checks[]）；部分页失败仍 `RENDER_PREVIEW_FAILED`；超时保持 `RENDER_PREVIEW_FAILED` 并清理登记 PID |
+
+**保留/延期**：`confirm-template` 回执内嵌 mode manifest 摘要 → v7.1；每 AC 多证据 ref 表 → v7.1；Windows 真机 COM E2E 维持实验能力延期。

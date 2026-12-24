@@ -208,6 +208,46 @@ def _load_slide_visual_carrier(svg_path: Path, page_id: str, plan_cache: dict[Pa
     return plan_cache[rdir].get(slide_id)
 
 
+def _load_slide_fact_refs(
+    svg_path: Path, page_id: str, ref_cache: dict[Path, dict[str, list[str]]]
+) -> list[str]:
+    """Read plan-level fact_refs[] for the slide owning this SVG (AC-53 declaration side)."""
+    if svg_path.name == "slide.svg" and svg_path.parent.parent.name == "pages":
+        rdir = svg_path.parent.parent.parent
+        slide_id = svg_path.parent.name or page_id
+    elif svg_path.parent.name == "svg_output" and (
+        svg_path.parent.parent.name == "staging"
+        or svg_path.parent.parent.name.startswith(".build_staging.")
+    ):
+        m = _STAGED_SVG_NAME_RE.match(svg_path.name)
+        if not m:
+            return []
+        rdir = svg_path.parent.parent.parent
+        slide_id = m.group(1)
+    else:
+        return []
+    if rdir not in ref_cache:
+        mapping: dict[str, list[str]] = {}
+        plan_path = rdir / "storyline_plan.json"
+        if plan_path.is_file():
+            try:
+                plan_doc = json.loads(plan_path.read_text(encoding="utf-8"))
+                for sl in plan_doc.get("slides", []):
+                    if not isinstance(sl, dict) or not sl.get("slide_id"):
+                        continue
+                    refs: list[str] = []
+                    for ref in sl.get("fact_refs") or []:
+                        if isinstance(ref, str) and ref.strip():
+                            refs.append(ref.strip())
+                        elif isinstance(ref, dict) and str(ref.get("fact_id") or "").strip():
+                            refs.append(str(ref["fact_id"]).strip())
+                    mapping[str(sl["slide_id"])] = refs
+            except Exception:
+                pass
+        ref_cache[rdir] = mapping
+    return ref_cache[rdir].get(slide_id, [])
+
+
 def _check_carrier_degradation(
     root: Any,
     page_id: str,
@@ -662,6 +702,7 @@ def lint_pre_svgs(
     findings: list[dict[str, Any]] = []
     carriers_diagnostic: dict[str, Any] = {}
     plan_cache: dict[Path, dict[str, str]] = {}
+    plan_ref_cache: dict[Path, dict[str, list[str]]] = {}
     fact_cache: dict[Path, dict[str, Any] | None] = {}
     all_bindings: list[dict[str, Any]] = []
     titles_by_page: dict[str, str] = {}
@@ -701,6 +742,22 @@ def lint_pre_svgs(
             root, page_id, svg_path, fact_cache, findings
         )
         all_bindings.extend(page_bindings)
+        for ref_id in _load_slide_fact_refs(svg_path, page_id, plan_ref_cache):
+            rdir = _rdir_for_svg(svg_path)
+            fact_doc = _load_fact_base_for_rdir(rdir, fact_cache) if rdir is not None else None
+            known_ids = {
+                str(f.get("fact_id") or "").strip()
+                for f in (fact_doc or {}).get("facts", [])
+                if isinstance(f, dict) and f.get("fact_id")
+            }
+            if ref_id not in known_ids:
+                findings.append(
+                    {
+                        "page_id": page_id,
+                        "rule_id": "UNKNOWN_FACT_REF",
+                        "message": f"Plan fact_refs references fact_id '{ref_id}' not present in confirmed fact_base.",
+                    }
+                )
         if has_fact_base and not page_bindings and carrier in _STRUCTURED_CARRIERS:
             findings.append(
                 {

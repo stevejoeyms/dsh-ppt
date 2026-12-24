@@ -187,6 +187,22 @@ class TestSemanticBindings:
         assert any(f["rule_id"] == "FACT_BINDING_CONFLICT" for f in res["findings"])
         assert res["ok"] is False
 
+    def test_plan_fact_refs_unknown_id_blocks(self, tmp_path):
+        rdir = _make_run(tmp_path, TIMING_FB)
+        (rdir / "storyline_plan.json").write_text(
+            json.dumps(
+                {"slides": [{"slide_id": "s01", "fact_refs": ["f2", "f_missing"]}]},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        _write_svg(rdir / "pages/s01/slide.svg", '<text y="100">普通页</text>')
+        res = lint_pre_svgs([rdir / "pages/s01/slide.svg"], {}, run_vendor_checker=False)
+        unknown = [f for f in res["findings"] if f["rule_id"] == "UNKNOWN_FACT_REF"]
+        assert len(unknown) == 1
+        assert "f_missing" in unknown[0]["message"]
+        assert res["ok"] is False
+
 
 class TestLayoutFamily:
     def test_vertical_void_yellow_with_default_threshold(self, tmp_path):
@@ -370,6 +386,33 @@ class TestRecheck:
         assert cached.get("cached") is True
         assert cached["recheck_verdict"] == "ISSUES_FOUND"
         assert cached["ok"] is False
+
+    def test_recheck_detects_sibling_style_drift(self, tmp_path):
+        ws = tmp_path / "ws"
+        rdir = ws / ".ppt-expert" / "runs" / "run1"
+        rdir.mkdir(parents=True)
+        (rdir / "run_state.json").write_text("{}", encoding="utf-8")
+        prs = Presentation()
+        prs.slide_width = Inches(13.333)
+        prs.slide_height = Inches(7.5)
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        from pptx.dml.color import RGBColor
+        from pptx.enum.shapes import MSO_SHAPE
+
+        for i in range(4):
+            shape = slide.shapes.add_shape(
+                MSO_SHAPE.RECTANGLE, Inches(1 + i), Inches(1), Inches(0.8), Inches(0.8)
+            )
+            shape.fill.solid()
+            shape.fill.fore_color.rgb = RGBColor(0x99, 0x99, 0x99) if i == 3 else RGBColor(0x11, 0x11, 0x11)
+        deck = ws / "drift.pptx"
+        prs.save(str(deck))
+        res = recheck_deck(ws, "run1", deck)
+        report = json.loads(Path(res["recheck_report"]).read_text(encoding="utf-8"))
+        assert any(
+            f["rule_id"] == "LAYOUT_SIBLING_STYLE_DRIFT" for f in report["layout_findings"]
+        )
+        assert res["recheck_verdict"] == "ISSUES_FOUND"
 
     def test_cli_exit_code_nonzero_for_issues_and_invalid(self, tmp_path):
         ws = tmp_path / "ws"

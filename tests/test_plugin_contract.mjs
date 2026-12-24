@@ -334,6 +334,35 @@ test("9. V3 plugin contract: ALLOWED_COMMANDS, <=250 LOC, 3-way SKILL.md parity,
     assert.equal(stateRes.ok, false);
     assert.equal(stateRes.error_code, "INVALID_REVIEW_REPORT");
     assert.ok(!JSON.stringify(stateRes).includes("Traceback"), "Expected no Python traceback in EngineError");
+
+    const badPptm = path.join(tmpWs, "deck.pptm");
+    fs.writeFileSync(badPptm, "not-a-pptx");
+    const rcInvalid = await tool.execute({
+      command: "recheck-deck",
+      args: ["--workspace", tmpWs, "--run-id", "plugin_v3_run", "--pptx", badPptm],
+      workspaceRoot: tmpWs,
+    });
+    assert.equal(rcInvalid.ok, false);
+    assert.equal(rcInvalid.recheck_verdict, "INVALID_INPUT");
+    const rechecksDir = path.join(tmpWs, ".ppt-expert", "runs", "plugin_v3_run", ".review", "rechecks");
+    assert.ok(!fs.existsSync(rechecksDir), "INVALID_INPUT must not create recheck directory");
+
+    const outsidePptx = path.join(os.tmpdir(), `outside_ppt_${Date.now()}.pptx`);
+    fs.writeFileSync(outsidePptx, "x");
+    try {
+      const rcEscape = await tool.execute({
+        command: "recheck-deck",
+        args: ["--workspace", tmpWs, "--run-id", "plugin_v3_run", "--pptx", outsidePptx],
+        workspaceRoot: tmpWs,
+      });
+      assert.equal(rcEscape.ok, false);
+      assert.ok(
+        rcEscape.recheck_verdict === "INVALID_INPUT" || rcEscape.error_code === "INVALID_PATH",
+        `Expected INVALID_INPUT or INVALID_PATH, got ${JSON.stringify(rcEscape)}`
+      );
+    } finally {
+      fs.rmSync(outsidePptx, { force: true });
+    }
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }

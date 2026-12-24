@@ -399,6 +399,16 @@ class PowerPointComRenderer:
         _kill_registered_pids(_powerpnt_pids() - pids_before)
 
         pngs = sorted(work_dir.glob("slide-*.png"), key=_slide_png_sort_key)
+        if not pngs and (proc.returncode != 0 or failed_pages):
+            raise EngineError(
+                "RENDERER_UNAVAILABLE",
+                f"PowerPoint COM produced no pages (rc={proc.returncode}, failed_exports={len(failed_pages)}); COM backend unavailable.",
+                {
+                    "stderr": (stderr or "").strip()[-400:],
+                    "backend_id": self.backend_id,
+                    "checks": checks,
+                },
+            )
         if proc.returncode != 0 or failed_pages or not pngs:
             raise EngineError(
                 "RENDER_PREVIEW_FAILED",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+from pathlib import Path
 
 import pytest
 from pptx import Presentation
@@ -59,26 +60,33 @@ class TestEntryRoutingGuidance:
         assert exc.value.code == "SOURCE_ENTRY_MISMATCH"
 
 
-def _make_signature_deck(path, texts_per_slide):
+def _make_signature_deck(path, slides):
     prs = Presentation()
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)
     layout = prs.slide_layouts[6]
-    for texts in texts_per_slide:
+    for items in slides:
         slide = prs.slides.add_slide(layout)
-        top = 1
-        for t in texts:
-            tb = slide.shapes.add_textbox(Inches(1), Inches(top), Inches(4), Inches(0.5))
-            tb.text_frame.text = t
-            top += 1
+        top = 1.0
+        for text, zone in items:
+            if zone == "footer":
+                tb = slide.shapes.add_textbox(Inches(1), Inches(7.0), Inches(1), Inches(0.3))
+            else:
+                tb = slide.shapes.add_textbox(Inches(1), Inches(top), Inches(4), Inches(0.4))
+                top += 0.6
+            tb.text_frame.text = text
     prs.save(str(path))
     return path
 
 
 class TestTextSignatureMasking:
-    def test_page_number_label_equal_to_page_number_is_masked(self, tmp_path):
+    def test_page_number_label_at_page_bottom_is_masked(self, tmp_path):
         deck = _make_signature_deck(
-            tmp_path / "labels.pptx", [["AGENDA ITEM ONE", "1"], ["AGENDA ITEM ONE", "2"]]
+            tmp_path / "labels.pptx",
+            [
+                [("AGENDA ITEM ONE", "body"), ("1", "footer")],
+                [("AGENDA ITEM ONE", "body"), ("2", "footer")],
+            ],
         )
         pages = index_pages(deck, "salt")["pages"]
         assert pages[0]["text_signature"] is not None
@@ -86,17 +94,52 @@ class TestTextSignatureMasking:
 
     def test_years_stay_literal_so_pages_differing_in_year_do_not_merge(self, tmp_path):
         deck = _make_signature_deck(
-            tmp_path / "years.pptx", [["BUDGET PLAN 2024"], ["BUDGET PLAN 2025"]]
+            tmp_path / "years.pptx",
+            [[("BUDGET PLAN 2024", "body")], [("BUDGET PLAN 2025", "body")]],
         )
         pages = index_pages(deck, "salt")["pages"]
         assert pages[0]["text_signature"] != pages[1]["text_signature"]
 
-    def test_non_page_number_body_digits_stay_literal(self, tmp_path):
+    def test_body_digits_stay_literal_even_when_equal_to_page_number(self, tmp_path):
         deck = _make_signature_deck(
-            tmp_path / "stages.pptx", [["STAGE NOTE", "3"], ["STAGE NOTE", "4"]]
+            tmp_path / "body_digits.pptx",
+            [
+                [("STAGE NOTE FILLER", "body")],
+                [("STAGE NOTE FILLER", "body")],
+                [("STAGE NOTE", "body"), ("3", "body")],
+                [("STAGE NOTE", "body"), ("4", "body")],
+            ],
         )
         pages = index_pages(deck, "salt")["pages"]
-        assert pages[0]["text_signature"] != pages[1]["text_signature"]
+        assert pages[2]["page_number"] == 3 and pages[3]["page_number"] == 4
+        assert pages[2]["text_signature"] != pages[3]["text_signature"]
+
+    def test_check_source_budget_reports_size_and_slide_dimensions(self, tmp_path):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from ppt_expert_engine.distill_geometry import MAX_SOURCE_BYTES, check_source_budget
+
+        deck = _make_signature_deck(tmp_path / "small.pptx", [[("HELLO", "body")]])
+        fake_25 = SimpleNamespace(
+            slides=[object()] * 25,
+            slide_masters=[SimpleNamespace(slide_layouts=[object()] * 5)],
+        )
+        real_stat = Path.stat
+
+        def _big_stat(path_obj, *args, **kwargs):
+            st = real_stat(path_obj, *args, **kwargs)
+            attrs = {k: getattr(st, k) for k in dir(st) if k.startswith("st_") and k != "st_size"}
+            attrs["st_size"] = MAX_SOURCE_BYTES + 1
+            return SimpleNamespace(**attrs)
+
+        with mock.patch.object(Path, "stat", _big_stat):
+            with pytest.raises(EngineError) as exc:
+                check_source_budget(deck, prs=fake_25)
+        detail = exc.value.detail
+        dims = {d["dimension"] for d in detail["exceeded_dimensions"]}
+        assert {"file_size_bytes", "slide_count"} <= dims
+        assert "suggested_entry" not in detail
 
 
 class TestTolerantClustering:

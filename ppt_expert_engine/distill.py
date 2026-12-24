@@ -15,6 +15,7 @@ from pptx import Presentation
 from pptx.enum.dml import MSO_COLOR_TYPE, MSO_FILL, MSO_THEME_COLOR
 
 from .distill_geometry import (
+    MAX_SLIDE_COUNT,
     MAX_SOURCE_BYTES,
     catalog_layouts_and_families,
     check_source_budget,
@@ -573,10 +574,41 @@ def distill_template(
         raise EngineError("DISTILL_FAILED", f"Source PPTX not found: {src_path}")
     file_size_bytes = src_path.stat().st_size
     if file_size_bytes > MAX_SOURCE_BYTES:
+        slide_count: int | None = None
+        try:
+            import zipfile
+
+            with zipfile.ZipFile(src_path) as zf:
+                slide_count = sum(
+                    1
+                    for name in zf.namelist()
+                    if name.startswith("ppt/slides/slide") and name.endswith(".xml")
+                )
+        except Exception:
+            slide_count = None
+        violations = [f"file_size_bytes={file_size_bytes} > {MAX_SOURCE_BYTES}"]
+        exceeded: list[dict[str, Any]] = [
+            {"dimension": "file_size_bytes", "actual": file_size_bytes, "limit": MAX_SOURCE_BYTES}
+        ]
+        if slide_count is not None and slide_count > MAX_SLIDE_COUNT:
+            violations.append(f"slide_count={slide_count} > {MAX_SLIDE_COUNT}")
+            exceeded.append(
+                {"dimension": "slide_count", "actual": slide_count, "limit": MAX_SLIDE_COUNT}
+            )
+        details: dict[str, Any] = {
+            "entry": "standard",
+            "file_size_bytes": file_size_bytes,
+            "max_bytes": MAX_SOURCE_BYTES,
+            "violations": violations,
+            "exceeded_dimensions": exceeded,
+        }
+        if slide_count is not None:
+            details["slide_count"] = slide_count
         raise EngineError(
             "SOURCE_BUDGET_EXCEEDED",
-            f"Source PPTX size {file_size_bytes} bytes exceeds 128 MiB limit ({MAX_SOURCE_BYTES} bytes).",
-            {"file_size_bytes": file_size_bytes, "max_bytes": MAX_SOURCE_BYTES},
+            f"Source PPTX exceeds standard distillation budget: {'; '.join(violations)}. "
+            "No entry channel can accept this source: both standard and case-deck size limits are exceeded.",
+            details,
         )
 
     # Preflight checks before staging or calling ppt-master
