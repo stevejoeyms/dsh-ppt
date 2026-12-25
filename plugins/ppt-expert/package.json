@@ -10,12 +10,14 @@
   "exports": {
     ".": "./index.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "files": [
     "index.js",
     "runtime.js",
     "cordis.patch.yml",
+    "locale",
     "skills"
   ],
   "dsh": {
