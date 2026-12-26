@@ -244,18 +244,12 @@ foreach ($key in $envMap.Keys) {
     if (-not $SessionOnly) { [Environment]::SetEnvironmentVariable($key, $val, "User") }
 }
 if ($UsingDeps) {
-    $existingUserPP = [Environment]::GetEnvironmentVariable("PYTHONPATH", "User")
-    if (-not $existingUserPP) { $existingUserPP = "" }
-    if ($existingUserPP -notlike "*$DepsDir*") {
-        $newUserPP = if ($existingUserPP) { $existingUserPP.TrimEnd(";") + ";" + $DepsDir } else { $DepsDir }
-        $env:PYTHONPATH = if ($env:PYTHONPATH) { $env:PYTHONPATH.TrimEnd(";") + ";" + $DepsDir } else { $DepsDir }
-        if (-not $SessionOnly) { [Environment]::SetEnvironmentVariable("PYTHONPATH", $newUserPP, "User") }
-    }
+    Write-Info ("Local Python dependencies ready at " + $DepsDir + " (auto-mounted by plugin runtime.js; global User PYTHONPATH is NOT modified).")
 }
 if ($SessionOnly) {
     Write-Info "Environment applied to this session only (-SessionOnly)."
 } else {
-    Write-Info "User-level environment updated: PPT_EXPERT_ENGINE_ROOT / PPT_EXPERT_PYTHON / PPT_EXPERT_SOFFICE / PPT_EXPERT_PDFTOPPM (+ PYTHONPATH when .deps used). PATH untouched. Restart DSH to pick up the new environment."
+    Write-Info "User-level environment updated: PPT_EXPERT_ENGINE_ROOT / PPT_EXPERT_PYTHON / PPT_EXPERT_SOFFICE / PPT_EXPERT_PDFTOPPM. Global PATH and PYTHONPATH untouched. Restart DSH to pick up the new environment."
 }
 
 # 5. Preflight smoke check

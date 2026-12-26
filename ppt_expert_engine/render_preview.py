@@ -123,31 +123,15 @@ class LibreOfficeRenderer:
 
     @staticmethod
     def _find_soffice() -> str | None:
-        override = str(os.environ.get("PPT_EXPERT_SOFFICE") or "").strip().strip('"')
-        if override and Path(override).is_file():
-            return str(Path(override))
-        found = shutil.which("soffice") or shutil.which("libreoffice")
-        if found:
-            return found
-        if sys.platform == "darwin":
-            mac_app = Path("/Applications/LibreOffice.app/Contents/MacOS/soffice")
-            if mac_app.is_file() and os.access(mac_app, os.X_OK):
-                return str(mac_app)
-        return None
+        from .runtime_paths import find_soffice
+
+        return find_soffice()
 
     @staticmethod
     def _find_pdftoppm() -> str | None:
-        override = str(os.environ.get("PPT_EXPERT_PDFTOPPM") or "").strip().strip('"')
-        if override and Path(override).is_file():
-            return str(Path(override))
-        found = shutil.which("pdftoppm")
-        if found:
-            return found
-        for cand in ("/opt/homebrew/bin/pdftoppm", "/usr/local/bin/pdftoppm", "/usr/bin/pdftoppm"):
-            p = Path(cand)
-            if p.is_file() and os.access(p, os.X_OK):
-                return str(p)
-        return None
+        from .runtime_paths import find_pdftoppm
+
+        return find_pdftoppm()
 
     def probe(self) -> dict[str, Any] | None:
         soffice = self._find_soffice()
@@ -234,6 +218,14 @@ $width = [int]$env:DSH_PPT_WIDTH
 $app = New-Object -ComObject PowerPoint.Application
 $app.AutomationSecurity = 3
 try {
+    try {
+        Add-Type -Namespace DshWin32 -Name Native -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr hWnd, out uint lpdwProcessId);' -ErrorAction SilentlyContinue
+        [uint32]$comPid = 0
+        if ($app.Hwnd -ne 0) {
+            [void][DshWin32.Native]::GetWindowThreadProcessId([System.IntPtr]$app.Hwnd, [ref]$comPid)
+            if ($comPid -gt 0) { Write-Output ("COM_PID {0}" -f $comPid) }
+        }
+    } catch {}
     $pres = $app.Presentations.Open($src, $true, $false, $false)
     try {
         $i = 0
@@ -256,12 +248,11 @@ try {
 """
 
 
-def _powerpnt_pids() -> set[str]:
-    """Best-effort snapshot of running POWERPNT.EXE PIDs (win32 only).
+def _powerpnt_pids() -> set[str] | None:
+    """Snapshot running POWERPNT.EXE PIDs (win32 only).
 
-    Used as a PID registry: only POWERPNT processes that appear AFTER this
-    backend spawned PowerShell are eligible for cleanup (never global kill
-    by image name, protecting the user's own unsaved presentations).
+    Returns None when the snapshot cannot be reliably obtained so callers MUST
+    skip POWERPNT cleanup rather than risking killing pre-existing user sessions.
     """
     if sys.platform != "win32":
         return set()
@@ -273,13 +264,43 @@ def _powerpnt_pids() -> set[str]:
             timeout=15,
         )
     except Exception:
-        return set()
+        return None
+    if proc.returncode != 0:
+        return None
     pids: set[str] = set()
     for line in (proc.stdout or "").splitlines():
         parts = [p.strip().strip('"') for p in line.split('","')]
         if len(parts) >= 2 and parts[1].isdigit():
             pids.add(parts[1])
     return pids
+
+
+def _extract_com_pid(stdout: str) -> str | None:
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith("COM_PID "):
+            tok = line.split(" ", 1)[1].strip()
+            if tok.isdigit():
+                return tok
+    return None
+
+
+def _select_owned_powerpnt_pids(
+    pids_before: set[str] | None,
+    pids_after: set[str] | None,
+    com_pid: str | None = None,
+) -> set[str]:
+    """Return only POWERPNT PIDs proven to belong to this COM invocation."""
+    if pids_before is None or pids_after is None:
+        return set()
+    new_pids = pids_after - pids_before
+    if not new_pids:
+        return set()
+    if com_pid is not None:
+        return {com_pid} if com_pid in new_pids else set()
+    if len(new_pids) == 1:
+        return new_pids
+    return set()
 
 
 def _kill_registered_pids(pids: set[str]) -> None:
@@ -362,7 +383,8 @@ class PowerPointComRenderer:
         env["DSH_PPTX_SRC"] = str(Path(pptx_path).resolve())
         env["DSH_PPT_OUT"] = str(work_dir.resolve())
         env["DSH_PPT_WIDTH"] = str(max(960, int(dpi * 13.333)))
-        env["USERPROFILE"] = tempfile.mkdtemp(prefix="dsh_ppt_com_profile_")
+        com_profile_dir = tempfile.mkdtemp(prefix="dsh_ppt_com_profile_")
+        env["USERPROFILE"] = com_profile_dir
 
         pids_before = _powerpnt_pids()
         proc = subprocess.Popen(
@@ -373,36 +395,45 @@ class PowerPointComRenderer:
             text=True,
         )
         try:
-            stdout, stderr = proc.communicate(timeout=timeout_sec)
-        except subprocess.TimeoutExpired:
-            subprocess.run(
-                ["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True
-            )
-            _kill_registered_pids(_powerpnt_pids() - pids_before)
             try:
-                proc.communicate(timeout=10)
-            except Exception:
-                pass
-            raise EngineError(
-                "RENDER_PREVIEW_FAILED",
-                f"PowerPoint COM export timed out after {timeout_sec}s; spawned process tree (PID {proc.pid}) and registered POWERPNT PIDs terminated.",
-                {
-                    "backend_id": self.backend_id,
-                    "pid": proc.pid,
-                    "powerpnt_registry_cleanup": True,
-                    "checks": [
-                        {
-                            "check": "com_export_timeout",
-                            "ok": False,
-                            "timeout_sec": timeout_sec,
-                        }
-                    ],
-                },
-            )
+                stdout, stderr = proc.communicate(timeout=timeout_sec)
+            except subprocess.TimeoutExpired:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True
+                )
+                owned = _select_owned_powerpnt_pids(pids_before, _powerpnt_pids())
+                if owned:
+                    _kill_registered_pids(owned)
+                try:
+                    proc.communicate(timeout=10)
+                except Exception:
+                    pass
+                raise EngineError(
+                    "RENDER_PREVIEW_FAILED",
+                    f"PowerPoint COM export timed out after {timeout_sec}s; spawned process tree (PID {proc.pid}) terminated.",
+                    {
+                        "backend_id": self.backend_id,
+                        "pid": proc.pid,
+                        "powerpnt_registry_cleanup": bool(owned),
+                        "checks": [
+                            {
+                                "check": "com_export_timeout",
+                                "ok": False,
+                                "timeout_sec": timeout_sec,
+                            }
+                        ],
+                    },
+                )
 
-        checks = _parse_com_page_checks(stdout)
-        failed_pages = [c for c in checks if not c.get("ok")]
-        _kill_registered_pids(_powerpnt_pids() - pids_before)
+            checks = _parse_com_page_checks(stdout)
+            failed_pages = [c for c in checks if not c.get("ok")]
+            owned = _select_owned_powerpnt_pids(
+                pids_before, _powerpnt_pids(), com_pid=_extract_com_pid(stdout)
+            )
+            if owned:
+                _kill_registered_pids(owned)
+        finally:
+            shutil.rmtree(com_profile_dir, ignore_errors=True)
 
         pngs = sorted(work_dir.glob("slide-*.png"), key=_slide_png_sort_key)
         if not pngs and (proc.returncode != 0 or failed_pages):
@@ -436,10 +467,12 @@ def register_renderer(backend: RendererBackend) -> None:
     _RENDERER_REGISTRY[backend.backend_id] = backend
 
 
-def resolve_renderer(backend: str = "auto") -> RendererBackend | None:
-    """Resolve a probed RendererBackend by name or 'auto'."""
+def resolve_renderer(backend: str = "auto", *, allow_experimental: bool = False) -> RendererBackend | None:
+    """Resolve a probed RendererBackend by name or 'auto' (auto skips experimental backends)."""
     if backend == "auto":
         for candidate in _RENDERER_REGISTRY.values():
+            if not allow_experimental and getattr(candidate, "experimental", False) is True:
+                continue
             if candidate.probe() is not None:
                 return candidate
         return None
@@ -447,6 +480,13 @@ def resolve_renderer(backend: str = "auto") -> RendererBackend | None:
     if candidate is None or candidate.probe() is None:
         return None
     return candidate
+
+
+def is_experimental_backend(backend_id: str | None) -> bool:
+    if not backend_id:
+        return False
+    cand = _RENDERER_REGISTRY.get(str(backend_id))
+    return bool(cand is not None and getattr(cand, "experimental", False) is True)
 
 
 register_renderer(LibreOfficeRenderer())
@@ -836,6 +876,7 @@ def render_pptx_preview(
     )
 
     probe_meta = renderer.probe() or {"backend_id": renderer.backend_id, "fidelity_tier": renderer.fidelity_tier}
+    is_exp = bool(getattr(renderer, "experimental", False) is True or probe_meta.get("experimental") is True)
     report: dict[str, Any] = {
         "ok": True,
         "schema_version": "2.0",
@@ -843,7 +884,8 @@ def render_pptx_preview(
         **({"run_id": run_id, "revision": int(state.get("revision", 1))} if run_id is not None else {}),
         "status": "RENDERED",
         "visual_verified": True,
-        "delivery_eligible": True,
+        "experimental": is_exp,
+        "delivery_eligible": not is_exp,
         "pptx_path": str(src),
         "export_sha256": export_sha,
         "backend_id": renderer.backend_id,

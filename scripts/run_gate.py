@@ -13,7 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-REQUIRED_SCENARIOS = [f"AC-{i:02d}" for i in range(1, 63)]
+REQUIRED_SCENARIOS = [f"AC-{i:02d}" for i in range(1, 71)]
 REQUIRED_GATE_STEPS = (
     "vendor_attribution_guard",
     "offline_deps_audit",
@@ -86,6 +86,14 @@ SCENARIO_EVIDENCE_MAP = {
     "AC-60": "tests/test_v7_distill_mvp.py::TestPreviewSeparation::test_preview_deck_marked_human_preview_only",
     "AC-61": "tests/test_v7_distill_mvp.py::TestEntryRoutingGuidance::test_standard_over_budget_suggests_case_deck",
     "AC-62": "tests/test_plugin_contract.mjs::9. V3 plugin contract: ALLOWED_COMMANDS, <=250 LOC, 3-way SKILL.md parity, and get-run-state fail-closed on corrupt .review JSON",
+    "AC-63": "tests/test_v71_brief_and_hardening.py::TestAC63VisibleBindingAndMixedFieldSort::test_ac63_boundary_negation_empty_and_mixed_field_sort",
+    "AC-64": "tests/test_v71_brief_and_hardening.py::TestAC64FullPipelineBannedWording::test_ac64_plan_svg_pptx_banned_wording_and_out_of_scope_exemption",
+    "AC-65": "tests/test_v71_brief_and_hardening.py::TestAC65LayoutBackgroundLineAndRecheckSafe::test_ac65_background_rect_line_path_and_recheck_single_interval",
+    "AC-66": "tests/test_v71_brief_and_hardening.py::TestAC66DistillUniquenessSlidePartAndRouting::test_ac66_unique_expression_id_3d_chart_slide_part_and_routing",
+    "AC-67": "tests/test_v71_brief_and_hardening.py::TestAC67ComIsolationOfflineAndLocaleAudit::test_ac67_com_isolation_preflight_exit_deps_and_locale_audit",
+    "AC-68": "tests/test_v71_brief_and_hardening.py::TestAC68UniversalBriefAndAlignmentCard::test_ac68_universal_brief_hash_compat_and_card_tamper_guard",
+    "AC-69": "tests/test_v71_brief_and_hardening.py::TestAC69SemanticPlanAndRequiredBindings::test_ac69_shift_left_refs_must_claims_and_required_bindings",
+    "AC-70": "tests/test_v71_brief_and_hardening.py::TestAC70DeckContextAndStaleSlideGuard::test_ac70_tiered_context_p0_pinning_and_stale_slide_blocking",
 }
 
 
@@ -205,6 +213,11 @@ def _run_offline_deps_audit(root: Path | None = None) -> tuple[dict, str]:
         p = base_root / "plugins" / "ppt-expert" / rel
         if p.is_file():
             expected_payload.append((p, f"package/{rel}"))
+    locale_dir = base_root / "plugins" / "ppt-expert" / "locale"
+    if locale_dir.is_dir():
+        for p in sorted(locale_dir.glob("*.json")):
+            if p.is_file():
+                expected_payload.append((p, f"package/locale/{p.name}"))
     for p in sorted((base_root / "scripts").glob("*.py")):
         if p.is_file():
             expected_payload.append((p, f"package/scripts/{p.name}"))
@@ -283,7 +296,7 @@ def _check_scenario_passed(test_ref: str, py_output: str, node_output: str) -> b
     if len(parts) != 3:
         return False
     file_rel, cls_name, meth_name = parts
-    if file_rel.startswith("tests/test_v7_"):
+    if file_rel.startswith(("tests/test_v7_", "tests/test_v71_")):
         pat_pytest = re.compile(rf"^{re.escape(test_ref)}\s+PASSED\b", re.MULTILINE)
         return bool(pat_pytest.search(py_output))
     mod_name = Path(file_rel).stem
@@ -315,6 +328,7 @@ def main(argv: list[str] | None = None) -> int:
                 "tests/test_v7_facts_mvp.py",
                 "tests/test_v7_semantic_mvp.py",
                 "tests/test_v7_distill_mvp.py",
+                "tests/test_v71_brief_and_hardening.py",
                 "-v",
             ],
         ),
@@ -341,7 +355,7 @@ def main(argv: list[str] | None = None) -> int:
             "step_status": step_map.get(
                 "node_plugin_contract"
                 if tref.startswith("tests/test_plugin_contract.mjs::")
-                else ("python_pytest_v7" if tref.startswith("tests/test_v7_") else "python_unittest"),
+                else ("python_pytest_v7" if tref.startswith(("tests/test_v7_", "tests/test_v71_")) else "python_unittest"),
                 "UNKNOWN",
             ),
         }

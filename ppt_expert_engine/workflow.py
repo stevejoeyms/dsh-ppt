@@ -25,9 +25,20 @@ except ImportError:  # pragma: no cover - POSIX
     msvcrt = None  # type: ignore[assignment]
 
 from .contracts import compose_contract
+from .deck_context import (
+    DEFAULT_MAX_CONTEXT_TOKENS,
+    build_slide_deck_context,
+    compute_slide_context_sha256,
+)
 from .distill_tracks import assert_editable_variant
 from .errors import EngineError
-from .facts import check_banned_wording, get_fact_base_status, verify_plan_facts
+from .facts import (
+    canonical_fact_base_sha256,
+    check_banned_wording,
+    get_fact_base_status,
+    verify_plan_facts,
+)
+from .semantic_bindings import fact_known_fields
 from .run_state import (
     _ID_RE,
     _validate_id,
@@ -626,9 +637,12 @@ def init_run(
     preset_id: str = "consulting-async",
     override_path: str | Path | None = None,
     fact_gate: str = "required",
+    brief_gate: str = "optional",
 ) -> dict[str, Any]:
     if fact_gate not in {"required", "legacy_exempt"}:
         raise EngineError("INVALID_ARGUMENTS", f"Invalid fact_gate: {fact_gate!r}")
+    if brief_gate not in {"required", "optional"}:
+        raise EngineError("INVALID_ARGUMENTS", f"Invalid brief_gate: {brief_gate!r}")
     rdir = run_dir_for(workspace_root, run_id, create=False)
     if (rdir / "run_state.json").exists():
         raise EngineError("RUN_EXISTS", f"Run '{run_id}' already exists.")
@@ -648,7 +662,12 @@ def init_run(
     contract_path = rdir / "design_contract.json"
     atomic_write_json(contract_path, contract_doc)
     fc = {**fc, "output_path": str(contract_path)}
-    run_schema = "5.0" if fact_gate == "required" else "4.0"
+    if fact_gate != "required":
+        run_schema = "4.0"
+    elif brief_gate == "required":
+        run_schema = "7.1"
+    else:
+        run_schema = "5.0"
     v6_state_extra: dict[str, Any] = {}
     if contract_doc.get("template_version") == "v6" or contract_doc.get("template_assets_manifest"):
         tdir = resolve_template_dir(template_alias)
@@ -664,6 +683,7 @@ def init_run(
         "schema_version": "1.0",
         "run_schema": run_schema,
         "fact_gate": fact_gate,
+        "brief_gate": brief_gate,
         "run_id": run_id,
         "stage": "frozen",
         "authoritative_mode": "svg_authored",
@@ -792,6 +812,153 @@ def _resolve_title_style_acks(
     return acked
 
 
+def _load_optional_fact_doc(rdir: Path) -> dict[str, Any] | None:
+    fb_path = rdir / "fact_base.json"
+    if not fb_path.is_file():
+        return None
+    try:
+        loaded = json.loads(fb_path.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else None
+    except Exception:
+        return None
+
+
+def _validate_plan_semantic_refs(rdir: Path, plan_doc: dict[str, Any]) -> None:
+    """Shift-left semantic reference & must-claim coverage checks on save-plan and confirm-plan."""
+    arcs_raw = plan_doc.get("storyline_arc")
+    arc_ids: set[str] = set()
+    if arcs_raw is not None:
+        if not isinstance(arcs_raw, list):
+            raise EngineError("INVALID_PLAN", "storyline_arc must be a list of arc objects.")
+        for idx, arc in enumerate(arcs_raw):
+            if not isinstance(arc, dict):
+                raise EngineError("INVALID_PLAN", f"storyline_arc[{idx}] must be an object.")
+            aid = str(arc.get("arc_id") or "").strip()
+            if not aid or aid in arc_ids:
+                raise EngineError("INVALID_PLAN", f"storyline_arc[{idx}] has empty or duplicate arc_id {aid!r}.")
+            arc_ids.add(aid)
+
+    fact_doc = _load_optional_fact_doc(rdir)
+    facts_by_id: dict[str, dict[str, Any]] = {}
+    claims_by_id: dict[str, dict[str, Any]] = {}
+    brief_doc = fact_doc.get("brief") if isinstance(fact_doc, dict) and isinstance(fact_doc.get("brief"), dict) else None
+
+    if fact_doc is not None:
+        for f in fact_doc.get("facts") or []:
+            if isinstance(f, dict) and f.get("fact_id"):
+                facts_by_id[str(f["fact_id"]).strip()] = f
+        if brief_doc is not None:
+            for cl in brief_doc.get("required_claims") or []:
+                if isinstance(cl, dict) and cl.get("claim_id"):
+                    claims_by_id[str(cl["claim_id"]).strip()] = cl
+        brief_ref = plan_doc.get("brief_ref")
+        if isinstance(brief_ref, dict) and brief_ref.get("fact_base_sha256"):
+            cur_sha = canonical_fact_base_sha256(fact_doc)
+            if str(brief_ref["fact_base_sha256"]).strip() != cur_sha:
+                raise EngineError(
+                    "BRIEF_REF_MISMATCH",
+                    "plan.brief_ref.fact_base_sha256 does not match current fact_base.json.",
+                    {"plan_ref": brief_ref["fact_base_sha256"], "current_fact_base_sha256": cur_sha},
+                )
+
+    covered_claim_ids: set[str] = set()
+    plan_fact_ids_used: set[str] = set()
+
+    for sl in plan_doc.get("slides") or []:
+        if not isinstance(sl, dict):
+            continue
+        sid = str(sl.get("slide_id") or "")
+        if sl.get("arc_id") is not None:
+            s_arc = str(sl.get("arc_id") or "").strip()
+            if s_arc and s_arc not in arc_ids:
+                raise EngineError(
+                    "UNKNOWN_SEMANTIC_REF",
+                    f"Slide '{sid}' references unknown arc_id '{s_arc}'.",
+                    {"slide_id": sid, "ref_kind": "arc_id", "ref_value": s_arc},
+                )
+        for ev in sl.get("evidence_refs") or []:
+            if isinstance(ev, dict) and ev.get("fact_id"):
+                plan_fact_ids_used.add(str(ev["fact_id"]).strip())
+
+        if fact_doc is not None:
+            for ref in sl.get("fact_refs") or []:
+                if isinstance(ref, str):
+                    fid, field = ref.strip(), None
+                elif isinstance(ref, dict):
+                    fid = str(ref.get("fact_id") or "").strip()
+                    field = str(ref.get("field") or "").strip() or None
+                else:
+                    raise EngineError(
+                        "UNKNOWN_SEMANTIC_REF",
+                        f"Slide '{sid}' has invalid fact_refs entry {ref!r}.",
+                        {"slide_id": sid, "ref_kind": "fact_id", "ref_value": str(ref)},
+                    )
+                if not fid or fid not in facts_by_id:
+                    raise EngineError(
+                        "UNKNOWN_SEMANTIC_REF",
+                        f"Slide '{sid}' fact_refs references unknown fact_id '{fid}'.",
+                        {"slide_id": sid, "ref_kind": "fact_id", "ref_value": fid},
+                    )
+                if field and field not in fact_known_fields(facts_by_id[fid]):
+                    raise EngineError(
+                        "UNKNOWN_SEMANTIC_REF",
+                        f"Slide '{sid}' fact_refs references unknown field '{field}' on fact '{fid}'.",
+                        {"slide_id": sid, "ref_kind": "fact_field", "ref_value": f"{fid}.{field}"},
+                    )
+                plan_fact_ids_used.add(fid)
+
+            for rb in sl.get("required_bindings") or []:
+                if not isinstance(rb, dict) or not rb.get("fact_id"):
+                    raise EngineError(
+                        "UNKNOWN_SEMANTIC_REF",
+                        f"Slide '{sid}' has invalid required_bindings entry {rb!r}.",
+                        {"slide_id": sid, "ref_kind": "required_binding", "ref_value": str(rb)},
+                    )
+                fid = str(rb["fact_id"]).strip()
+                field = str(rb.get("field") or "").strip() or None
+                if fid not in facts_by_id:
+                    raise EngineError(
+                        "UNKNOWN_SEMANTIC_REF",
+                        f"Slide '{sid}' required_bindings references unknown fact_id '{fid}'.",
+                        {"slide_id": sid, "ref_kind": "fact_id", "ref_value": fid},
+                    )
+                if field and field not in fact_known_fields(facts_by_id[fid]):
+                    raise EngineError(
+                        "UNKNOWN_SEMANTIC_REF",
+                        f"Slide '{sid}' required_bindings references unknown field '{field}' on fact '{fid}'.",
+                        {"slide_id": sid, "ref_kind": "fact_field", "ref_value": f"{fid}.{field}"},
+                    )
+                plan_fact_ids_used.add(fid)
+
+            for cid_raw in sl.get("claim_refs") or []:
+                cid = str(cid_raw or "").strip()
+                if not cid or cid not in claims_by_id:
+                    raise EngineError(
+                        "UNKNOWN_SEMANTIC_REF",
+                        f"Slide '{sid}' claim_refs references unknown claim_id '{cid}'.",
+                        {"slide_id": sid, "ref_kind": "claim_id", "ref_value": cid},
+                    )
+                covered_claim_ids.add(cid)
+
+    if claims_by_id:
+        uncovered: list[str] = []
+        for cid, cl in claims_by_id.items():
+            if str(cl.get("priority") or "must").lower() != "must":
+                continue
+            if cid in covered_claim_ids:
+                continue
+            cl_frefs = [str(r).strip() for r in (cl.get("fact_refs") or []) if str(r).strip()]
+            if cl_frefs and all(r in plan_fact_ids_used for r in cl_frefs):
+                continue
+            uncovered.append(cid)
+        if uncovered:
+            raise EngineError(
+                "REQUIRED_CLAIM_UNCOVERED",
+                f"Plan fails to cover required must-priority brief claim(s): {', '.join(sorted(uncovered))}.",
+                {"uncovered_claim_ids": sorted(uncovered)},
+            )
+
+
 def save_plan(
     workspace_root: str | Path,
     run_id: str,
@@ -814,6 +981,7 @@ def save_plan(
             return cached
 
         slides = validate_plan_schema(plan_data)
+        _validate_plan_semantic_refs(rdir, plan_data)
         check_banned_wording(rdir, plan_data)
         final_plan_data = _validate_and_enrich_v6_plan(plan_data, tdir, contract) if tdir is not None else plan_data
 
@@ -858,6 +1026,7 @@ def confirm_plan(
         if plan_doc.get("contract_sha256") != state.get("contract_sha256"):
             raise EngineError("CONTRACT_DRIFT", "storyline_plan.json contract_sha256 does not match run contract.")
         fact_info = verify_plan_facts(rdir, plan_doc, run_state=state)
+        _validate_plan_semantic_refs(rdir, plan_doc)
         check_banned_wording(rdir, plan_doc)
 
         title_overrides = None
@@ -966,8 +1135,10 @@ def get_slide_brief(
     workspace_root: str | Path,
     run_id: str,
     slide_id: str,
+    *,
+    max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
 ) -> dict[str, Any]:
-    """Return a single slide's expression brief plus contract rule_pack/theme context."""
+    """Return a single slide's expression brief plus tiered deck_context and contract context."""
     _validate_id(slide_id, "slide_id")
     rdir = run_dir_for(workspace_root, run_id, create=False)
     load_run_state(rdir)
@@ -981,6 +1152,15 @@ def get_slide_brief(
     slide_entry = next((s for s in plan_doc.get("slides", []) if isinstance(s, dict) and s.get("slide_id") == slide_id), None)
     if slide_entry is None:
         raise EngineError("UNKNOWN_SLIDE_ID", f"Slide '{slide_id}' is not in storyline_plan.json.")
+
+    fact_doc = _load_optional_fact_doc(rdir)
+    ctx_bundle = build_slide_deck_context(
+        contract,
+        fact_doc,
+        plan_doc,
+        slide_id,
+        max_context_tokens=max_context_tokens,
+    )
 
     theme_doc = contract.get("theme", {})
     profile_doc = contract.get("profile", {})
@@ -1000,6 +1180,10 @@ def get_slide_brief(
         "plan_schema_version": plan_doc.get("plan_schema_version", "2.0"),
         "out_of_scope": plan_doc.get("out_of_scope"),
         "brief": slide_entry,
+        "deck_context": ctx_bundle["deck_context"],
+        "binding_hints": ctx_bundle["binding_hints"],
+        "context_sha256": ctx_bundle["context_sha256"],
+        "token_budget": ctx_bundle["token_budget"],
         "rule_pack": contract.get("rule_pack") or profile_doc.get("rule_pack") or {},
         "theme": {
             "theme_id": contract.get("theme_id") or theme_doc.get("theme_id"),
@@ -1095,13 +1279,30 @@ def compile_slide(
         if spec_data is not None:
             atomic_write_json(pdir / "spec.json", spec_data)
         svg_sha = hashlib.sha256(svg_text.encode("utf-8")).hexdigest()
-        atomic_write_json(pdir / "meta.json", {"slide_id": slide_id, "svg_sha256": svg_sha})
+        fact_doc = _load_optional_fact_doc(rdir)
+        ctx_sha = compute_slide_context_sha256(contract, fact_doc, plan_doc, slide_id)
+        meta_doc: dict[str, Any] = {
+            "slide_id": slide_id,
+            "svg_sha256": svg_sha,
+            "context_sha256": ctx_sha,
+            "semantic_context_sha256": ctx_sha,
+            "confirmed_plan_sha256": state.get("confirmed_plan_sha256"),
+        }
+        if state.get("confirmed_fact_base_sha256"):
+            meta_doc["confirmed_fact_base_sha256"] = state["confirmed_fact_base_sha256"]
+        atomic_write_json(pdir / "meta.json", meta_doc)
 
         state["stage"] = "producing"
         state["revision"] = int(state.get("revision", 1)) + 1
         invalidate_build_state(rdir, state)
         save_run_state(rdir, state)
-        return {"ok": True, "slide_id": slide_id, "svg_sha256": svg_sha, "page_dir": str(pdir)}
+        return {
+            "ok": True,
+            "slide_id": slide_id,
+            "svg_sha256": svg_sha,
+            "context_sha256": ctx_sha,
+            "page_dir": str(pdir),
+        }
 
 
 def save_review_report(

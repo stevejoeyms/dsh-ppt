@@ -529,13 +529,32 @@ def apply_review_patch(
             snap_info = _capture_patch_snapshot(rdir, state, patch_id, run_id, slide_snap_files)
 
             try:
+                from .deck_context import compute_slide_context_sha256
+
+                fb_doc_patch: dict[str, Any] | None = None
+                fb_path_patch = rdir / "fact_base.json"
+                if fb_path_patch.is_file():
+                    try:
+                        loaded_fb_p = json.loads(fb_path_patch.read_text(encoding="utf-8"))
+                        if isinstance(loaded_fb_p, dict):
+                            fb_doc_patch = loaded_fb_p
+                    except Exception:
+                        fb_doc_patch = None
+
                 for sid, txt in patch_contents.items():
                     pdir = rdir / "pages" / sid
                     atomic_write_text(pdir / "slide.svg", txt)
-                    atomic_write_json(
-                        pdir / "meta.json",
-                        {"slide_id": sid, "svg_sha256": hashlib.sha256(txt.encode("utf-8")).hexdigest()},
-                    )
+                    ctx_sha = compute_slide_context_sha256(contract, fb_doc_patch, plan_doc, sid)
+                    meta_doc: dict[str, Any] = {
+                        "slide_id": sid,
+                        "svg_sha256": hashlib.sha256(txt.encode("utf-8")).hexdigest(),
+                        "context_sha256": ctx_sha,
+                        "semantic_context_sha256": ctx_sha,
+                        "confirmed_plan_sha256": state.get("confirmed_plan_sha256"),
+                    }
+                    if state.get("confirmed_fact_base_sha256"):
+                        meta_doc["confirmed_fact_base_sha256"] = state["confirmed_fact_base_sha256"]
+                    atomic_write_json(pdir / "meta.json", meta_doc)
 
                 target_svg_paths = [rdir / "pages" / sid / "slide.svg" for sid in sorted(target_ids)]
                 lint_res = lint_pre_svgs(target_svg_paths, contract, run_vendor_checker=True)
@@ -551,7 +570,11 @@ def apply_review_patch(
                 state["rework_round"] = next_round
                 save_run_state(rdir, state)
                 build_res = build_pptx(workspace_root, run_id)
-                post_res = lint_post_pptx(Path(build_res["output_pptx"]), expected_slide_count=len(declared_ids))
+                post_res = lint_post_pptx(
+                    Path(build_res["output_pptx"]),
+                    expected_slide_count=len(declared_ids),
+                    fact_doc=fb_doc_patch,
+                )
                 if not post_res["ok"]:
                     raise EngineError("POST_GATE_FAILED", "Patched PPTX failed post-lint.", post_res)
                 run_qa_gate(workspace_root, run_id)

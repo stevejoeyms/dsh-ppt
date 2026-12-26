@@ -350,52 +350,15 @@ def _is_blocking(finding: dict[str, Any]) -> bool:
     return str(finding.get("severity") or "error").lower() != "warning"
 
 
-def _norm_binding_value(text: str) -> str:
-    return " ".join(unicodedata.normalize("NFKC", str(text)).lower().split())
-
-
-def _fact_canonical_values(fact: dict[str, Any]) -> set[str]:
-    """Per-kind canonical value set for declarative binding comparison."""
-    kind = str(fact.get("kind") or "").strip()
-    vals: set[str] = set()
-    for w in fact.get("allowed_wording") or []:
-        if isinstance(w, str) and w.strip():
-            vals.add(_norm_binding_value(w))
-    if kind == "entity":
-        for k in ("term", "refers_to"):
-            if isinstance(fact.get(k), str) and fact[k].strip():
-                vals.add(_norm_binding_value(fact[k]))
-    elif kind == "timing":
-        for k in ("system", "trigger", "artifact", "where", "channel"):
-            if isinstance(fact.get(k), str) and fact[k].strip():
-                vals.add(_norm_binding_value(fact[k]))
-    elif kind in {"quantitative", "threshold"}:
-        v = fact.get("value")
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
-            s = str(int(v)) if float(v).is_integer() else str(v)
-            vals.add(s)
-            unit = _norm_binding_value(fact.get("unit") or "")
-            if unit:
-                vals.add(f"{s}{unit}")
-                vals.add(f"{s} {unit}")
-    else:
-        for k in ("statement", "claim", "value"):
-            if isinstance(fact.get(k), str) and fact[k].strip():
-                vals.add(_norm_binding_value(fact[k]))
-    return vals
-
-
-_FACT_KIND_FIELDS: dict[str, set[str]] = {
-    "entity": {"term", "refers_to", "entity_kind"},
-    "timing": {"system", "trigger", "artifact", "where", "channel"},
-    "quantitative": {"value", "unit", "period", "comparator"},
-    "threshold": {"value", "unit", "period", "comparator"},
-    "qualitative": {"statement", "claim", "value"},
-}
-
-
-def _fact_known_fields(fact: dict[str, Any]) -> set[str]:
-    return _FACT_KIND_FIELDS.get(str(fact.get("kind") or "").strip(), set())
+from .semantic_bindings import (
+    binding_group_sort_key,
+    check_pptx_banned_wording,
+    check_svg_banned_wording,
+    fact_canonical_values as _fact_canonical_values,
+    fact_known_fields as _fact_known_fields,
+    normalize_binding_value as _norm_binding_value,
+    visible_text_matches_binding,
+)
 
 
 def _rdir_for_svg(svg_path: Path) -> Path | None:
@@ -496,19 +459,24 @@ def _collect_fact_bindings(
                         ),
                     }
                 )
-            elif vis_text:
-                nv, nt = _norm_binding_value(val), _norm_binding_value(vis_text)
-                if nv not in nt and nt not in nv:
-                    findings.append(
-                        {
-                            "page_id": page_id,
-                            "rule_id": "FACT_BINDING_TEXT_MISMATCH",
-                            "message": (
-                                f"Visible text {vis_text!r} on page contradicts bound "
-                                f"data-fact-value={val!r} for fact '{fid}'."
-                            ),
-                        }
-                    )
+            else:
+                tag = elem.tag.split("}")[-1].lower() if isinstance(elem.tag, str) else ""
+                binding_mode = str(elem.attrib.get("data-fact-binding-mode") or "").strip().lower()
+                if not vis_text and binding_mode == "metadata-only" and tag not in {"text", "tspan"}:
+                    pass
+                else:
+                    matched, reason = visible_text_matches_binding(val, vis_text)
+                    if not matched:
+                        findings.append(
+                            {
+                                "page_id": page_id,
+                                "rule_id": "FACT_BINDING_TEXT_MISMATCH",
+                                "message": (
+                                    f"Visible text {vis_text!r} on page does not match bound "
+                                    f"data-fact-value={val!r} for fact '{fid}' ({reason})."
+                                ),
+                            }
+                        )
         else:
             if vis_text:
                 if canonical and _norm_binding_value(vis_text) not in canonical:
@@ -550,6 +518,150 @@ def _extract_title_text(root: Any) -> str:
     return ""
 
 
+_SVG_NON_VISUAL_TAGS = {"defs", "clippath", "mask", "pattern", "symbol", "metadata", "title", "desc", "style"}
+_PATH_TOKEN_RE = re.compile(r"[MmLlHhVvCcSsQqTtAaZz]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+
+
+def _svg_canvas_dims(root: Any) -> tuple[float, float]:
+    vb = str(root.attrib.get("viewBox") or "").strip()
+    if vb:
+        parts = [p for p in re.split(r"[\s,]+", vb) if p]
+        if len(parts) == 4:
+            try:
+                return float(parts[2]), float(parts[3])
+            except ValueError:
+                pass
+    w = _parse_px(root.attrib.get("width"), 1280.0) or 1280.0
+    h = _parse_px(root.attrib.get("height"), 720.0) or 720.0
+    return w, h
+
+
+def _is_background_rect(elem: Any, canvas_w: float, canvas_h: float) -> bool:
+    role = str(elem.attrib.get("data-role") or "").strip().lower()
+    eid = str(elem.attrib.get("id") or "").strip().lower()
+    if role == "background" or eid.startswith("bg_"):
+        return True
+    w = _parse_px(elem.attrib.get("width"), None)
+    h = _parse_px(elem.attrib.get("height"), None)
+    if w is None or h is None or canvas_w <= 0 or canvas_h <= 0:
+        return False
+    if w >= 0.85 * canvas_w and h >= 0.85 * canvas_h:
+        return True
+    if (w * h) >= 0.85 * (canvas_w * canvas_h):
+        return True
+    return False
+
+
+def _path_y_span(d_attr: str) -> tuple[float, float] | None:
+    tokens = _PATH_TOKEN_RE.findall(d_attr or "")
+    if not tokens:
+        return None
+    ys: list[float] = []
+    idx = 0
+    cmd = ""
+    cx = cy = sx = sy = 0.0
+
+    def _num() -> float | None:
+        nonlocal idx
+        if idx >= len(tokens) or tokens[idx].isalpha():
+            return None
+        val = float(tokens[idx])
+        idx += 1
+        return val
+
+    while idx < len(tokens):
+        if tokens[idx].isalpha():
+            cmd = tokens[idx]
+            idx += 1
+        if not cmd:
+            break
+        if cmd in ("Z", "z"):
+            cx, cy = sx, sy
+            ys.append(cy)
+            cmd = ""
+        elif cmd in ("M", "m", "L", "l", "T", "t"):
+            x = _num()
+            y = _num()
+            if x is None or y is None:
+                break
+            if cmd.islower():
+                cx += x
+                cy += y
+            else:
+                cx, cy = x, y
+            if cmd in ("M", "m"):
+                sx, sy = cx, cy
+                cmd = "l" if cmd == "m" else "L"
+            ys.append(cy)
+        elif cmd in ("H", "h"):
+            x = _num()
+            if x is None:
+                break
+            cx = cx + x if cmd == "h" else x
+            ys.append(cy)
+        elif cmd in ("V", "v"):
+            y = _num()
+            if y is None:
+                break
+            cy = cy + y if cmd == "v" else y
+            ys.append(cy)
+        elif cmd in ("C", "c"):
+            vals = [_num() for _ in range(6)]
+            if any(v is None for v in vals):
+                break
+            if cmd == "c":
+                ys.extend([cy + vals[1], cy + vals[3], cy + vals[5]])  # type: ignore[operator]
+                cx += vals[4]  # type: ignore[operator]
+                cy += vals[5]  # type: ignore[operator]
+            else:
+                ys.extend([vals[1], vals[3], vals[5]])  # type: ignore[list-item]
+                cx, cy = vals[4], vals[5]  # type: ignore[assignment]
+        elif cmd in ("S", "s", "Q", "q"):
+            vals = [_num() for _ in range(4)]
+            if any(v is None for v in vals):
+                break
+            if cmd.islower():
+                ys.extend([cy + vals[1], cy + vals[3]])  # type: ignore[operator]
+                cx += vals[2]  # type: ignore[operator]
+                cy += vals[3]  # type: ignore[operator]
+            else:
+                ys.extend([vals[1], vals[3]])  # type: ignore[list-item]
+                cx, cy = vals[2], vals[3]  # type: ignore[assignment]
+        elif cmd in ("A", "a"):
+            vals = [_num() for _ in range(7)]
+            if any(v is None for v in vals):
+                break
+            if cmd == "a":
+                cx += vals[5]  # type: ignore[operator]
+                cy += vals[6]  # type: ignore[operator]
+            else:
+                cx, cy = vals[5], vals[6]  # type: ignore[assignment]
+            ys.append(cy)
+        else:
+            break
+    return (min(ys), max(ys)) if ys else None
+
+
+def _element_y_span(elem: Any) -> tuple[float, float] | None:
+    tag = elem.tag.split("}")[-1].lower() if isinstance(elem.tag, str) else ""
+    if tag == "rect":
+        y = _parse_px(elem.attrib.get("y"), 0.0) or 0.0
+        h = _parse_px(elem.attrib.get("height"), 0.0) or 0.0
+        return (y, y + h)
+    if tag == "line":
+        y1 = _parse_px(elem.attrib.get("y1"), None)
+        y2 = _parse_px(elem.attrib.get("y2"), None)
+        if y1 is None and y2 is None:
+            return None
+        a = y1 if y1 is not None else y2
+        b = y2 if y2 is not None else y1
+        assert a is not None and b is not None
+        return (min(a, b), max(a, b))
+    if tag == "path":
+        return _path_y_span(str(elem.attrib.get("d") or ""))
+    return None
+
+
 def _lint_page_layout(
     root: Any,
     page_id: str,
@@ -565,23 +677,45 @@ def _lint_page_layout(
     conclusion_band_source = (
         "contract" if "conclusion_band_px" in layout_checks else "default"
     )
+    canvas_w, canvas_h = _svg_canvas_dims(root)
 
     intervals: list[tuple[float, float]] = []
-    for elem in root.iter():
-        tag = elem.tag.split("}")[-1].lower()
+    visible_nodes: list[Any] = []
+    visible_parents: list[Any] = []
+
+    def _walk_visual(node: Any) -> None:
+        tag = node.tag.split("}")[-1].lower() if isinstance(node.tag, str) else ""
+        if tag in _SVG_NON_VISUAL_TAGS:
+            return
+        layer = str(node.attrib.get("data-pptx-layer") or "").strip().lower()
+        if layer in {"master", "layout"}:
+            return
+        vis = str(node.attrib.get("visibility") or "").strip().lower()
+        disp = str(node.attrib.get("display") or "").strip().lower()
+        if vis == "hidden" or disp == "none":
+            return
+        visible_nodes.append(node)
+        visible_parents.append(node)
         if tag in {"text", "tspan"}:
-            if not "".join(elem.itertext()).strip():
-                continue
-            y = _parse_px(elem.attrib.get("y"), None)
-            if y is None:
-                continue
-            intervals.append((y - 14.0, y + 4.0))
-        elif tag in {"rect", "image"}:
-            y = _parse_px(elem.attrib.get("y"), None)
-            h = _parse_px(elem.attrib.get("height"), None)
-            if y is None or h is None or h <= 0:
-                continue
-            intervals.append((y, y + h))
+            if "".join(node.itertext()).strip():
+                y = _parse_px(node.attrib.get("y"), None)
+                if y is not None:
+                    intervals.append((y - 14.0, y + 4.0))
+        elif tag == "rect":
+            if not _is_background_rect(node, canvas_w, canvas_h):
+                y = _parse_px(node.attrib.get("y"), None)
+                h = _parse_px(node.attrib.get("height"), None)
+                if y is not None and h is not None and h > 0:
+                    intervals.append((y, y + h))
+        elif tag == "image":
+            y = _parse_px(node.attrib.get("y"), None)
+            h = _parse_px(node.attrib.get("height"), None)
+            if y is not None and h is not None and h > 0:
+                intervals.append((y, y + h))
+        for child in node:
+            _walk_visual(child)
+
+    _walk_visual(root)
 
     max_gap = 0.0
     if len(intervals) >= 2:
@@ -606,7 +740,7 @@ def _lint_page_layout(
             }
         )
 
-    for elem in root.iter():
+    for elem in visible_nodes:
         role = str(elem.attrib.get("data-role") or "")
         eid = str(elem.attrib.get("id") or "")
         if "conclusion" not in role and "conclusion" not in eid:
@@ -614,11 +748,12 @@ def _lint_page_layout(
         tag = elem.tag.split("}")[-1].lower()
         if tag not in {"rect", "line", "path"}:
             continue
-        y = _parse_px(elem.attrib.get("y"), 0.0) or 0.0
-        h = _parse_px(elem.attrib.get("height"), 0.0) or 0.0
-        band_lo, band_hi = y - conclusion_band, y + h + conclusion_band
+        span = _element_y_span(elem)
+        if span is None:
+            continue
+        band_lo, band_hi = span[0] - conclusion_band, span[1] + conclusion_band
         has_text = False
-        for t in root.iter():
+        for t in visible_nodes:
             if t.tag.split("}")[-1].lower() not in {"text", "tspan"}:
                 continue
             if not "".join(t.itertext()).strip():
@@ -652,8 +787,14 @@ def _lint_page_layout(
                 return v.strip().lower()
         return ""
 
-    for parent in root.iter():
-        rects = [c for c in parent if c.tag.split("}")[-1].lower() == "rect"]
+    for parent in visible_parents:
+        rects = [
+            c
+            for c in parent
+            if isinstance(c.tag, str)
+            and c.tag.split("}")[-1].lower() == "rect"
+            and not _is_background_rect(c, canvas_w, canvas_h)
+        ]
         if len(rects) < 3:
             continue
         role_groups: dict[tuple[str, int, int], list[Any]] = {}
@@ -690,6 +831,39 @@ def _lint_page_layout(
                 )
 
 
+def _load_slide_required_bindings(
+    svg_path: Path, page_id: str, cache: dict[Path, dict[str, list[dict[str, Any]]]]
+) -> list[dict[str, Any]]:
+    if svg_path.name == "slide.svg" and svg_path.parent.parent.name == "pages":
+        rdir = svg_path.parent.parent.parent
+        slide_id = svg_path.parent.name or page_id
+    elif svg_path.parent.name == "svg_output" and (
+        svg_path.parent.parent.name == "staging"
+        or svg_path.parent.parent.name.startswith(".build_staging.")
+    ):
+        m = _STAGED_SVG_NAME_RE.match(svg_path.name)
+        if not m:
+            return []
+        rdir = svg_path.parent.parent.parent
+        slide_id = m.group(1)
+    else:
+        return []
+    if rdir not in cache:
+        mapping: dict[str, list[dict[str, Any]]] = {}
+        plan_path = rdir / "storyline_plan.json"
+        if plan_path.is_file():
+            try:
+                pdoc = json.loads(plan_path.read_text(encoding="utf-8"))
+                for sl in pdoc.get("slides", []):
+                    if isinstance(sl, dict) and sl.get("slide_id"):
+                        rbs = [rb for rb in (sl.get("required_bindings") or []) if isinstance(rb, dict) and rb.get("fact_id")]
+                        mapping[str(sl["slide_id"])] = rbs
+            except Exception:
+                pass
+        cache[rdir] = mapping
+    return cache[rdir].get(slide_id, [])
+
+
 def lint_pre_svgs(
     svg_paths: list[Path],
     contract: dict[str, Any],
@@ -703,6 +877,7 @@ def lint_pre_svgs(
     carriers_diagnostic: dict[str, Any] = {}
     plan_cache: dict[Path, dict[str, str]] = {}
     plan_ref_cache: dict[Path, dict[str, list[str]]] = {}
+    plan_req_bind_cache: dict[Path, dict[str, list[dict[str, Any]]]] = {}
     fact_cache: dict[Path, dict[str, Any] | None] = {}
     all_bindings: list[dict[str, Any]] = []
     titles_by_page: dict[str, str] = {}
@@ -737,17 +912,23 @@ def lint_pre_svgs(
         carrier = _load_slide_visual_carrier(svg_path, page_id, plan_cache)
         _check_carrier_degradation(root, page_id, carrier, findings)
 
-        # V7: declarative semantic bindings + layout integrity (yellow family)
+        # V7: declarative semantic bindings + SVG banned wording + layout integrity (yellow family)
         page_bindings, has_fact_base = _collect_fact_bindings(
             root, page_id, svg_path, fact_cache, findings
         )
         all_bindings.extend(page_bindings)
+        rdir_for_page = _rdir_for_svg(svg_path)
+        fact_doc_for_page = (
+            _load_fact_base_for_rdir(rdir_for_page, fact_cache)
+            if rdir_for_page is not None
+            else None
+        )
+        if fact_doc_for_page is not None:
+            findings.extend(check_svg_banned_wording(root, page_id, fact_doc_for_page))
         for ref_id in _load_slide_fact_refs(svg_path, page_id, plan_ref_cache):
-            rdir = _rdir_for_svg(svg_path)
-            fact_doc = _load_fact_base_for_rdir(rdir, fact_cache) if rdir is not None else None
             known_ids = {
                 str(f.get("fact_id") or "").strip()
-                for f in (fact_doc or {}).get("facts", [])
+                for f in (fact_doc_for_page or {}).get("facts", [])
                 if isinstance(f, dict) and f.get("fact_id")
             }
             if ref_id not in known_ids:
@@ -767,6 +948,25 @@ def lint_pre_svgs(
                     "message": f"Structured page (visual_carrier='{carrier}') declares zero data-fact-id bindings.",
                 }
             )
+        req_bindings = _load_slide_required_bindings(svg_path, page_id, plan_req_bind_cache)
+        if req_bindings:
+            present_pairs = {(b["fact_id"], b["field"]) for b in page_bindings}
+            present_fids = {b["fact_id"] for b in page_bindings}
+            for rb in req_bindings:
+                rb_fid = str(rb["fact_id"]).strip()
+                rb_field = str(rb.get("field") or "").strip() or None
+                satisfied = (rb_fid, rb_field) in present_pairs if rb_field else (rb_fid in present_fids)
+                if not satisfied:
+                    findings.append(
+                        {
+                            "page_id": page_id,
+                            "rule_id": "REQUIRED_BINDING_MISSING",
+                            "message": (
+                                f"Slide '{page_id}' is missing required declarative SVG binding for "
+                                f"fact '{rb_fid}'" + (f" field '{rb_field}'" if rb_field else "") + "."
+                            ),
+                        }
+                    )
         _lint_page_layout(root, page_id, layout_checks, findings)
         title_text = _extract_title_text(root)
         if title_text:
@@ -1066,7 +1266,7 @@ def lint_pre_svgs(
         grouped_bindings.setdefault((b["fact_id"], b["field"]), []).append(
             (b["page_id"], _norm_binding_value(b["value"]))
         )
-    for (fid, field), entries in sorted(grouped_bindings.items()):
+    for (fid, field), entries in sorted(grouped_bindings.items(), key=binding_group_sort_key):
         distinct = {v for _, v in entries}
         if len(distinct) > 1:
             detail = ", ".join(f"{p}={v!r}" for p, v in entries)
@@ -1106,7 +1306,12 @@ def lint_pre_svgs(
     }
 
 
-def lint_post_pptx(pptx_path: Path, expected_slide_count: int | None = None) -> dict[str, Any]:
+def lint_post_pptx(
+    pptx_path: Path,
+    expected_slide_count: int | None = None,
+    *,
+    fact_doc: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Run deterministic post-compile OOXML + pptx_delivery_check.py checks."""
     ext_media = validate_pptx_archive(pptx_path, error_code="POST_GATE_FAILED", collect_external_media=True)
     if ext_media:
@@ -1287,6 +1492,8 @@ def lint_post_pptx(pptx_path: Path, expected_slide_count: int | None = None) -> 
                         }
                     )
 
+    if fact_doc is not None:
+        findings.extend(check_pptx_banned_wording(pptx_path, fact_doc))
     return {"ok": len(findings) == 0, "stage": "post", "findings": findings}
 
 
@@ -1355,6 +1562,21 @@ def run_qa_gate(
 
         svg_paths = [sp for _, sp in active_slides]
         is_rt = manifest.get("authoritative_mode") == "pptx_roundtrip"
+        fb_for_post = _load_fact_base_for_rdir(rdir, {})
+        if not is_rt:
+            from .deck_context import find_stale_slides
+
+            stale_slides = find_stale_slides(rdir, contract, fb_for_post, plan_doc, active_slides)
+            if stale_slides:
+                raise EngineError(
+                    "STALE_SLIDE_CONTEXT",
+                    f"{len(stale_slides)} compiled slide(s) are stale relative to current brief/fact/plan context: "
+                    f"{[s['slide_id'] for s in stale_slides]}.",
+                    {
+                        "stale_slide_ids": [s["slide_id"] for s in stale_slides],
+                        "stale_slides": stale_slides,
+                    },
+                )
         pre_res = lint_pre_svgs(
             svg_paths,
             contract,
@@ -1377,7 +1599,11 @@ def run_qa_gate(
                     }
                 )
                 pre_res["ok"] = False
-        post_res = lint_post_pptx(pptx_path, expected_slide_count=len(active_slides))
+        post_res = lint_post_pptx(
+            pptx_path,
+            expected_slide_count=len(active_slides),
+            fact_doc=fb_for_post,
+        )
         expected_native = manifest.get("expected_native_objects") or {}
         if expected_native:
             from .compiler import verify_compiled_native_objects

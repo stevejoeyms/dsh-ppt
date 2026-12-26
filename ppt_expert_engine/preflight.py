@@ -47,25 +47,15 @@ _WIN_CJK_FONT_CANDIDATES = (
 
 
 def _find_soffice() -> str | None:
-    found = shutil.which("soffice") or shutil.which("libreoffice")
-    if found:
-        return found
-    if sys.platform == "darwin":
-        mac_app = Path("/Applications/LibreOffice.app/Contents/MacOS/soffice")
-        if mac_app.is_file() and os.access(mac_app, os.X_OK):
-            return str(mac_app)
-    return None
+    from .runtime_paths import find_soffice
+
+    return find_soffice()
 
 
 def _find_pdftoppm() -> str | None:
-    found = shutil.which("pdftoppm")
-    if found:
-        return found
-    for cand in ("/opt/homebrew/bin/pdftoppm", "/usr/local/bin/pdftoppm", "/usr/bin/pdftoppm"):
-        p = Path(cand)
-        if p.is_file() and os.access(p, os.X_OK):
-            return str(p)
-    return None
+    from .runtime_paths import find_pdftoppm
+
+    return find_pdftoppm()
 
 
 def _run_version_probe(cmd: list[str]) -> tuple[bool, str]:

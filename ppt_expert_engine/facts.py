@@ -15,6 +15,7 @@ from .attestation import (
     token_sha256,
     verify_attestation,
 )
+from .brief import render_alignment_card, validate_and_normalize_brief
 from .errors import EngineError
 from .run_state import (
     invalidate_build_state,
@@ -49,7 +50,7 @@ def _safe_float(raw: Any, label: str) -> float:
 
 def canonical_fact_base_sha256(fact_doc: dict[str, Any]) -> str:
     """Compute canonical SHA-256 of the authoritative fact base content."""
-    body = {
+    body: dict[str, Any] = {
         "schema_version": fact_doc.get("schema_version", "1.0"),
         "no_external_facts": bool(fact_doc.get("no_external_facts", False)),
         "sources": fact_doc.get("sources", []),
@@ -58,6 +59,9 @@ def canonical_fact_base_sha256(fact_doc: dict[str, Any]) -> str:
     alignment = fact_doc.get("alignment") or []
     if alignment:
         body["alignment"] = alignment
+    brief = fact_doc.get("brief")
+    if isinstance(brief, dict) and brief:
+        body["brief"] = brief
     return canonical_sha256(body)
 
 
@@ -84,7 +88,12 @@ def _validate_string_list(fact: dict[str, Any], field: str, idx: int, fid: str) 
     return [w.strip() for w in items]
 
 
-def _validate_fact_base_payload(fact_base_data: Any) -> dict[str, Any]:
+def _validate_fact_base_payload(
+    fact_base_data: Any,
+    *,
+    brief_required: bool = False,
+    default_preset: str = "consulting-async",
+) -> dict[str, Any]:
     if not isinstance(fact_base_data, dict):
         raise EngineError("INVALID_FACT_BASE", "fact_base_data must be a JSON object.")
 
@@ -205,9 +214,43 @@ def _validate_fact_base_payload(fact_base_data: Any) -> dict[str, Any]:
                     f"facts[{idx}] ('{fid}') invalid entity_kind {ek!r}; expected one of {sorted(_VALID_ENTITY_KINDS)}.",
                 )
             norm_fact["entity_kind"] = ek
-            for list_f in ("say", "never"):
+            for list_f in ("say", "never", "aliases"):
                 if list_f in fact and fact[list_f] is not None:
                     norm_fact[list_f] = _validate_string_list(fact, list_f, idx, fid)
+            if "relations" in fact and fact["relations"] is not None:
+                rels = fact["relations"]
+                if not isinstance(rels, list):
+                    raise EngineError(
+                        "INVALID_FACT_BASE",
+                        f"facts[{idx}] ('{fid}') relations must be a list.",
+                    )
+                norm_rels: list[dict[str, Any]] = []
+                for ridx, rel in enumerate(rels):
+                    if not isinstance(rel, dict):
+                        raise EngineError(
+                            "INVALID_FACT_BASE",
+                            f"facts[{idx}] ('{fid}') relations[{ridx}] must be an object.",
+                        )
+                    tgt = rel.get("target_fact_id")
+                    pred = rel.get("type") or rel.get("predicate")
+                    if not isinstance(tgt, str) or not tgt.strip():
+                        raise EngineError(
+                            "INVALID_FACT_BASE",
+                            f"facts[{idx}] ('{fid}') relations[{ridx}] missing 'target_fact_id'.",
+                        )
+                    if not isinstance(pred, str) or not pred.strip():
+                        raise EngineError(
+                            "INVALID_FACT_BASE",
+                            f"facts[{idx}] ('{fid}') relations[{ridx}] missing 'type'/'predicate'.",
+                        )
+                    entry_rel: dict[str, Any] = {
+                        "type": pred.strip(),
+                        "target_fact_id": tgt.strip(),
+                    }
+                    if isinstance(rel.get("note"), str) and rel["note"].strip():
+                        entry_rel["note"] = rel["note"].strip()
+                    norm_rels.append(entry_rel)
+                norm_fact["relations"] = norm_rels
             norm_fact["confidence"] = _validated_confidence(fact, idx, fid)
         elif kind == "timing":
             for req_f in ("system", "trigger"):
@@ -218,7 +261,7 @@ def _validate_fact_base_payload(fact_base_data: Any) -> dict[str, Any]:
                         f"facts[{idx}] ('{fid}') timing fact missing required non-empty '{req_f}'.",
                     )
                 norm_fact[req_f] = val.strip()
-            for opt_f in ("artifact", "where", "channel"):
+            for opt_f in ("artifact", "where", "channel", "system_ref"):
                 if opt_f in fact and fact[opt_f] is not None:
                     val = fact[opt_f]
                     if not isinstance(val, str) or not val.strip():
@@ -245,10 +288,28 @@ def _validate_fact_base_payload(fact_base_data: Any) -> dict[str, Any]:
 
         norm_facts.append(norm_fact)
 
+    # Cross-fact reference checks (entity.relations[].target_fact_id & timing.system_ref)
+    for idx, nf in enumerate(norm_facts):
+        fid = nf["fact_id"]
+        if nf["kind"] == "entity" and nf.get("relations"):
+            for rel in nf["relations"]:
+                if rel["target_fact_id"] not in seen_fact_ids:
+                    raise EngineError(
+                        "INVALID_FACT_BASE",
+                        f"facts[{idx}] ('{fid}') relation references unknown target_fact_id {rel['target_fact_id']!r}.",
+                    )
+        if nf["kind"] == "timing" and nf.get("system_ref"):
+            if nf["system_ref"] not in seen_fact_ids:
+                raise EngineError(
+                    "INVALID_FACT_BASE",
+                    f"facts[{idx}] ('{fid}') system_ref references unknown fact_id {nf['system_ref']!r}.",
+                )
+
     alignment_raw = fact_base_data.get("alignment") or []
     if not isinstance(alignment_raw, list):
         raise EngineError("INVALID_FACT_BASE", "fact_base.alignment must be a list.")
     norm_alignment: list[dict[str, Any]] = []
+    seen_alignment_ids: set[str] = set()
     for aidx, item in enumerate(alignment_raw):
         if not isinstance(item, dict):
             raise EngineError("INVALID_FACT_BASE", f"alignment[{aidx}] must be an object.")
@@ -270,22 +331,47 @@ def _validate_fact_base_payload(fact_base_data: Any) -> dict[str, Any]:
                 "INVALID_FACT_BASE",
                 f"alignment[{aidx}] references unknown fact_id(s): {unknown}.",
             )
-        norm_alignment.append(
-            {
-                **item,
-                "topic": topic.strip(),
-                "conclusion": conclusion.strip(),
-                "fact_refs": [r.strip() for r in refs],
-            }
+        norm_entry: dict[str, Any] = {
+            **item,
+            "topic": topic.strip(),
+            "conclusion": conclusion.strip(),
+            "fact_refs": [r.strip() for r in refs],
+        }
+        if item.get("alignment_id") is not None:
+            aid = str(item["alignment_id"]).strip()
+            if not aid or aid in seen_alignment_ids:
+                raise EngineError(
+                    "INVALID_FACT_BASE",
+                    f"alignment[{aidx}] has empty or duplicate alignment_id {aid!r}.",
+                )
+            seen_alignment_ids.add(aid)
+            norm_entry["alignment_id"] = aid
+        norm_alignment.append(norm_entry)
+
+    raw_brief = fact_base_data.get("brief")
+    norm_brief: dict[str, Any] | None = None
+    if raw_brief is not None and raw_brief != {}:
+        norm_brief = validate_and_normalize_brief(
+            raw_brief,
+            known_fact_ids=seen_fact_ids,
+            default_preset=default_preset,
+        )
+    elif brief_required:
+        raise EngineError(
+            "BRIEF_REQUIRED",
+            "This run requires a structured 'brief' section in fact_base.json before confirmation.",
         )
 
-    return {
+    out_payload: dict[str, Any] = {
         "schema_version": str(fact_base_data.get("schema_version", "1.0")),
         "no_external_facts": no_external,
         "sources": norm_sources,
         "facts": norm_facts,
         "alignment": norm_alignment,
     }
+    if norm_brief is not None:
+        out_payload["brief"] = norm_brief
+    return out_payload
 
 
 def _load_json_dict(path: Path, code: str, label: str) -> dict[str, Any]:
@@ -298,19 +384,29 @@ def _load_json_dict(path: Path, code: str, label: str) -> dict[str, Any]:
     return data
 
 
-def _write_human_review_prompt(rdir: Path, run_id: str, fb_sha: str, review_token: str, norm: dict[str, Any]) -> Path:
+def _write_human_review_prompt(
+    rdir: Path,
+    run_id: str,
+    fb_sha: str,
+    review_token: str,
+    norm: dict[str, Any],
+    *,
+    card_sha: str | None = None,
+) -> Path:
     prompt_path = rdir / "fact_base_review_prompt.txt"
     lines = [
-        f"PPT Expert v5 Fact Base Human Review Prompt",
+        "PPT Expert Fact Base & Alignment Card Human Review Prompt",
         f"run_id: {run_id}",
         f"fact_base_sha256: {fb_sha}",
+        *([f"alignment_card_sha256: {card_sha}"] if card_sha else []),
         f"no_external_facts: {norm['no_external_facts']}",
         f"source_count: {len(norm['sources'])}",
         f"fact_count: {len(norm['facts'])}",
+        f"has_brief: {bool(norm.get('brief'))}",
         f"review_token: {review_token}",
         "",
-        "Human reviewer: verify the facts in fact_base.json, then run:",
-        f"  confirm-fact-base --run-id {run_id} --review-token {review_token}",
+        "Human reviewer: verify fact_base_alignment_card.md and fact_base.json, then run:",
+        f"  confirm-fact-base --run-id {run_id} --review-token {review_token} --expected-sha256 {fb_sha[:16]}",
         "",
     ]
     atomic_write_text(prompt_path, "\n".join(lines))
@@ -332,7 +428,13 @@ def save_fact_base(
                 "Run is in 'needs_human' state; fact_base edits cannot clear the circuit breaker.",
             )
 
-        norm = _validate_fact_base_payload(fact_base_data)
+        brief_required = state.get("brief_gate") == "required" or state.get("run_schema") == "7.1"
+        default_preset = str(state.get("preset_id") or "consulting-async")
+        norm = _validate_fact_base_payload(
+            fact_base_data,
+            brief_required=brief_required,
+            default_preset=default_preset,
+        )
         new_sha = canonical_fact_base_sha256(norm)
 
         fb_path = rdir / "fact_base.json"
@@ -345,20 +447,28 @@ def save_fact_base(
         changed = prev_sha is None or prev_sha != new_sha
         review_token = generate_review_token()
         review_tok_sha = token_sha256(review_token)
+        card_md, card_sha = render_alignment_card(run_id, norm, new_sha)
+        card_path = rdir / "fact_base_alignment_card.md"
+        atomic_write_text(card_path, card_md)
+
         fact_doc = {
             **norm,
             "run_id": run_id,
             "fact_base_sha256": new_sha,
+            "alignment_card_sha256": card_sha,
             "review_token_sha256": review_tok_sha,
             "saved_at": _utc_now(),
         }
         atomic_write_json(fb_path, fact_doc)
-        prompt_path = _write_human_review_prompt(rdir, run_id, new_sha, review_token, norm)
+        prompt_path = _write_human_review_prompt(
+            rdir, run_id, new_sha, review_token, norm, card_sha=card_sha
+        )
 
         invalidated_plan = False
         if changed:
             review_path.unlink(missing_ok=True)
             state.pop("confirmed_fact_base_sha256", None)
+            state.pop("confirmed_alignment_card_sha256", None)
             state.pop("confirmed_plan_sha256", None)
             plan_path = rdir / "storyline_plan.json"
             if plan_path.is_file():
@@ -383,8 +493,11 @@ def save_fact_base(
             "run_id": run_id,
             "fact_base_path": str(fb_path),
             "fact_base_sha256": new_sha,
+            "alignment_card_path": str(card_path),
+            "alignment_card_sha256": card_sha,
             "review_prompt_path": str(prompt_path),
             "no_external_facts": norm["no_external_facts"],
+            "has_brief": bool(norm.get("brief")),
             "source_count": len(norm["sources"]),
             "fact_count": len(norm["facts"]),
             "confirmed": False if changed else review_path.is_file(),
@@ -396,8 +509,10 @@ def confirm_fact_base(
     workspace_root: str | Path,
     run_id: str,
     review_token: str,
+    *,
+    expected_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Validate review_token, write fact_base_review.json via attestation, and record confirmed_fact_base_sha256."""
+    """Validate review_token, alignment card integrity, optional expected_sha256, and record attestation."""
     if not isinstance(review_token, str) or not review_token.strip():
         raise EngineError("INVALID_REVIEW_TOKEN", "review_token must be a non-empty string.")
 
@@ -409,6 +524,13 @@ def confirm_fact_base(
             raise EngineError("FACT_BASE_NOT_FOUND", "fact_base.json does not exist for this run.")
 
         fact_doc = _load_json_dict(fb_path, "INVALID_FACT_BASE", "fact_base.json")
+        brief_required = state.get("brief_gate") == "required" or state.get("run_schema") == "7.1"
+        if brief_required and not (isinstance(fact_doc.get("brief"), dict) and fact_doc["brief"]):
+            raise EngineError(
+                "BRIEF_REQUIRED",
+                "This run requires a structured 'brief' section in fact_base.json before confirmation.",
+            )
+
         low_confidence = sorted(
             str(f.get("fact_id") or "")
             for f in fact_doc.get("facts", [])
@@ -421,10 +543,57 @@ def confirm_fact_base(
                 "human-verify and raise confidence before confirming.",
                 {"fact_ids": low_confidence},
             )
+
+        brief_doc = fact_doc.get("brief")
+        if isinstance(brief_doc, dict):
+            blocking_oq = [
+                q.get("question")
+                for q in (brief_doc.get("open_questions") or [])
+                if isinstance(q, dict) and q.get("blocking", True)
+            ]
+            if blocking_oq:
+                raise EngineError(
+                    "BRIEF_BLOCKING_QUESTIONS",
+                    f"Brief has {len(blocking_oq)} unresolved blocking open_question(s); resolve before confirming.",
+                    {"open_questions": blocking_oq},
+                )
+
+        fb_sha = canonical_fact_base_sha256(fact_doc)
+        if expected_sha256 is not None:
+            exp = str(expected_sha256).strip().lower()
+            if len(exp) < 12 or not fb_sha.startswith(exp):
+                raise EngineError(
+                    "FACT_BASE_SHA_MISMATCH",
+                    f"expected_sha256 {expected_sha256!r} does not match current fact_base_sha256 {fb_sha!r}.",
+                    {"expected_sha256": expected_sha256, "actual_sha256": fb_sha},
+                )
+
+        stored_card_sha = fact_doc.get("alignment_card_sha256")
+        card_path = rdir / "fact_base_alignment_card.md"
+        if stored_card_sha:
+            if not card_path.is_file():
+                raise EngineError(
+                    "ALIGNMENT_CARD_DRIFT",
+                    "fact_base_alignment_card.md is missing; re-save fact_base before confirming.",
+                )
+            import hashlib
+
+            disk_card_sha = hashlib.sha256(card_path.read_bytes()).hexdigest()
+            _, recomputed_card_sha = render_alignment_card(run_id, fact_doc, fb_sha)
+            if disk_card_sha != stored_card_sha or recomputed_card_sha != stored_card_sha:
+                raise EngineError(
+                    "ALIGNMENT_CARD_DRIFT",
+                    "fact_base_alignment_card.md or fact_base.json drifted after save-fact-base; re-save and review before confirming.",
+                    {
+                        "stored_card_sha256": stored_card_sha,
+                        "disk_card_sha256": disk_card_sha,
+                        "recomputed_card_sha256": recomputed_card_sha,
+                    },
+                )
+
         expected_token_sha = str(fact_doc.get("review_token_sha256") or "")
         if not expected_token_sha and fact_doc.get("review_token"):
             expected_token_sha = token_sha256(str(fact_doc["review_token"]))
-        fb_sha = canonical_fact_base_sha256(fact_doc)
 
         review_path = rdir / "fact_base_review.json"
         att_doc = record_attestation(
@@ -437,12 +606,15 @@ def confirm_fact_base(
         )
         confirmed_at = str(att_doc.get("attested_at") or att_doc.get("confirmed_at") or _utc_now())
         state["confirmed_fact_base_sha256"] = fb_sha
+        if stored_card_sha:
+            state["confirmed_alignment_card_sha256"] = stored_card_sha
         save_run_state(rdir, state)
 
         return {
             "ok": True,
             "run_id": run_id,
             "confirmed_fact_base_sha256": fb_sha,
+            **({"confirmed_alignment_card_sha256": stored_card_sha} if stored_card_sha else {}),
             "confirmed_at": confirmed_at,
             "review_path": str(review_path),
         }
@@ -466,7 +638,7 @@ def verify_plan_facts(
         except Exception:
             state = None
     is_v5_required = isinstance(state, dict) and (
-        state.get("run_schema") == "5.0" or state.get("fact_gate") == "required"
+        state.get("run_schema") in {"5.0", "7.1"} or state.get("fact_gate") == "required"
     )
 
     fb_path = rdir / "fact_base.json"
@@ -521,6 +693,9 @@ def verify_plan_facts(
             kind = str(fact.get("kind") or "quantitative").strip()
 
             for field in ("period", "source_ref"):
+                if field == "period" and kind in {"entity", "timing"}:
+                    if not ref.get("period") and not fact.get("period"):
+                        continue
                 p_val = str(ref.get(field) or "").strip()
                 f_val = str(fact.get(field) or "").strip()
                 if p_val != f_val:
@@ -612,53 +787,22 @@ def get_fact_base_status(rdir: Path) -> dict[str, Any] | None:
     }
 
 
-def _normalize_wording(text: str) -> str:
-    """NFKC (full/half-width folded) + casefold normalization for wording comparison."""
-    return unicodedata.normalize("NFKC", str(text)).lower()
-
-
-def _collect_strings(obj: Any, out: list[str]) -> None:
-    if isinstance(obj, str):
-        out.append(obj)
-    elif isinstance(obj, dict):
-        for value in obj.values():
-            _collect_strings(value, out)
-    elif isinstance(obj, list):
-        for value in obj:
-            _collect_strings(value, out)
-
-
 def check_banned_wording(rdir: Path, plan_doc: dict[str, Any]) -> None:
-    """Reject plan slides hitting entity facts' never[] banned wording (BANNED_WORDING).
+    """Reject plan audience-facing text hitting entity never[] or brief banned_phrases (BANNED_WORDING).
 
-    No-op when fact_base.json is absent (legacy v4 runs) or declares no never[] entries.
+    No-op when fact_base.json is absent (legacy v4 runs) or declares no banned phrases.
     """
+    from .semantic_bindings import check_plan_banned_wording
+
     fb_path = rdir / "fact_base.json"
     if not fb_path.is_file():
         return
     fact_doc = _load_json_dict(fb_path, "INVALID_FACT_BASE", "fact_base.json")
-
-    banned: list[tuple[str, str]] = []
-    for fact in fact_doc.get("facts", []):
-        if isinstance(fact, dict) and str(fact.get("kind") or "").strip() == "entity":
-            fid = str(fact.get("fact_id") or "")
-            for phrase in fact.get("never") or []:
-                if isinstance(phrase, str) and phrase.strip():
-                    banned.append((fid, phrase.strip()))
-    if not banned:
-        return
-
-    for slide in plan_doc.get("slides", []):
-        if not isinstance(slide, dict):
-            continue
-        chunks: list[str] = []
-        _collect_strings(slide, chunks)
-        text = _normalize_wording(" ".join(chunks))
-        sid = str(slide.get("slide_id") or "")
-        for fid, phrase in banned:
-            if _normalize_wording(phrase) in text:
-                raise EngineError(
-                    "BANNED_WORDING",
-                    f"Slide '{sid}' uses banned wording '{phrase}' from entity fact '{fid}' never[].",
-                    {"slide_id": sid, "fact_id": fid, "banned_phrase": phrase},
-                )
+    hits = check_plan_banned_wording(fact_doc, plan_doc)
+    if hits:
+        first = hits[0]
+        raise EngineError(
+            "BANNED_WORDING",
+            f"Slide '{first['slide_id']}' uses banned wording '{first['banned_phrase']}' from '{first['fact_id']}'.",
+            first,
+        )

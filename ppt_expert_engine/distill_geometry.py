@@ -65,14 +65,18 @@ def get_budget_policy(entry: str) -> SourceBudgetPolicy:
     )
 
 
-def _suggest_feasible_entry(entry: str, file_size_bytes: int, slide_count: int) -> dict[str, str] | None:
+def _suggest_feasible_entry(entry: str, file_size_bytes: int, slide_count: int) -> dict[str, Any] | None:
     """Return an actionable alternate-entry suggestion when the other channel fits the source."""
     if entry == "standard":
         alt = CASE_DECK_POLICY
         if slide_count >= alt.min_slides and file_size_bytes <= alt.max_bytes:
             return {
                 "suggested_entry": alt.entry,
-                "suggested_command": f"distill <source.pptx> --alias <alias> --entry {alt.entry}",
+                "suggested_command": f"distill <source.pptx> --alias <alias> --entry {alt.entry} --v6",
+                "suggested_commands": {
+                    "production": f"distill <source.pptx> --alias <alias> --entry {alt.entry} --v6",
+                    "analysis_only": f"distill <source.pptx> --alias <alias> --entry {alt.entry} --analysis-only",
+                },
             }
     return None
 

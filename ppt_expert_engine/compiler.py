@@ -1058,6 +1058,31 @@ def build_pptx(
                     _build_flat_spec_lock(contract, primary_language=lang, deck_title=deck_title),
                 )
 
+            # Enforce semantic context freshness before compiling (STALE_SLIDE_CONTEXT)
+            if not is_rt:
+                from .deck_context import find_stale_slides
+
+                fb_doc: dict[str, Any] | None = None
+                fb_path = rdir / "fact_base.json"
+                if fb_path.is_file():
+                    try:
+                        loaded_fb = json.loads(fb_path.read_text(encoding="utf-8"))
+                        if isinstance(loaded_fb, dict):
+                            fb_doc = loaded_fb
+                    except Exception:
+                        fb_doc = None
+                stale_slides = find_stale_slides(rdir, contract, fb_doc, plan_doc, active_slides)
+                if stale_slides:
+                    raise EngineError(
+                        "STALE_SLIDE_CONTEXT",
+                        f"{len(stale_slides)} compiled slide(s) are stale after brief/fact/plan changes: "
+                        f"{[s['slide_id'] for s in stale_slides]}; re-compile affected slides before build-pptx.",
+                        {
+                            "stale_slide_ids": [s["slide_id"] for s in stale_slides],
+                            "stale_slides": stale_slides,
+                        },
+                    )
+
             # Enforce deterministic pre-compile hard gate before compiling PPTX
             req_6z = bool(contract.get("legacy_6zone", False)) and not is_rt
             pre_res = lint_pre_svgs(staged_svgs, contract, run_vendor_checker=False, require_6zones=req_6z)

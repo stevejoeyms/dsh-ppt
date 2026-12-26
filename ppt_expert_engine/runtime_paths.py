@@ -61,6 +61,48 @@ def get_templates_dir() -> Path:
     return get_data_templates_dir()
 
 
+def find_soffice() -> str | None:
+    """SSOT binary discovery for LibreOffice soffice (env override -> portable -> PATH -> OS default)."""
+    override = str(os.environ.get("PPT_EXPERT_SOFFICE") or "").strip().strip('"')
+    if override and Path(override).is_file():
+        return str(Path(override))
+    portable_root = project_root() / "renderers" / "libreoffice"
+    if portable_root.is_dir():
+        exe_name = "soffice.exe" if sys.platform == "win32" else "soffice"
+        for hit in sorted(portable_root.rglob(exe_name)):
+            if hit.is_file():
+                return str(hit)
+    found = shutil.which("soffice") or shutil.which("libreoffice")
+    if found:
+        return found
+    if sys.platform == "darwin":
+        mac_app = Path("/Applications/LibreOffice.app/Contents/MacOS/soffice")
+        if mac_app.is_file() and os.access(mac_app, os.X_OK):
+            return str(mac_app)
+    return None
+
+
+def find_pdftoppm() -> str | None:
+    """SSOT binary discovery for Poppler pdftoppm (env override -> portable -> PATH -> OS default)."""
+    override = str(os.environ.get("PPT_EXPERT_PDFTOPPM") or "").strip().strip('"')
+    if override and Path(override).is_file():
+        return str(Path(override))
+    portable_root = project_root() / "renderers" / "poppler"
+    if portable_root.is_dir():
+        exe_name = "pdftoppm.exe" if sys.platform == "win32" else "pdftoppm"
+        for hit in sorted(portable_root.rglob(exe_name)):
+            if hit.is_file():
+                return str(hit)
+    found = shutil.which("pdftoppm")
+    if found:
+        return found
+    for cand in ("/opt/homebrew/bin/pdftoppm", "/usr/local/bin/pdftoppm", "/usr/bin/pdftoppm"):
+        p = Path(cand)
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    return None
+
+
 def utf16_path_len(p: Path | str) -> int:
     """Return path length in UTF-16 code units (matching Windows MAX_PATH semantics)."""
     return len(str(p).encode("utf-16-le")) // 2

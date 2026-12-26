@@ -633,7 +633,9 @@ class TestMatrix3TriageThresholdsAndRoleSwap(unittest.TestCase, _IsolatedDataEnv
         self.assertEqual(len(scarcity), 5)
         for m in cat["expression_modes"]:
             self.assertEqual(len(m["selected_variant_ids"]), 1)
-        self.assertEqual(evaluate_m1_gate(cat)["status"], "yellow")
+        m1_gate = evaluate_m1_gate(cat)
+        self.assertEqual(m1_gate["status"], "green")
+        self.assertEqual(m1_gate["scarcity_mode_count"], 5)
 
         # Zero-visible / all-hidden conservation
         src_hidden = self.ws / "all_hidden.pptx"

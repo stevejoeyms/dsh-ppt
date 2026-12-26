@@ -170,16 +170,31 @@ def evaluate_delivery_gate(
             reasons.append("qa_report.json is missing, stale, not PASS, or export_sha256 mismatches build_manifest.")
         return _finish("BUILD_READY", "UNVERIFIED")
 
-    # 2. Verify render_report.json
+    # 2. Verify render_report.json (reject experimental renderer backends for delivery)
+    from .render_preview import is_experimental_backend
+
+    render_is_experimental = bool(
+        render_report is not None
+        and (
+            render_report.get("experimental") is True
+            or (isinstance(render_report.get("renderer"), dict) and render_report["renderer"].get("experimental") is True)
+            or is_experimental_backend(render_report.get("backend_id"))
+        )
+    )
     if (
         render_report is None
         or render_report.get("status") != "RENDERED"
         or render_report.get("delivery_eligible") is not True
+        or render_is_experimental
         or render_report.get("export_sha256") != current_export_sha
         or int(render_report.get("revision", -1)) != revision
         or not render_report.get("render_sha256")
     ):
-        reasons.append("render_report.json is missing, stale, non-RENDERED, or export_sha256 mismatches.")
+        reasons.append(
+            "render_report.json uses an experimental backend (not delivery-eligible)."
+            if render_is_experimental
+            else "render_report.json is missing, stale, non-RENDERED, or export_sha256 mismatches."
+        )
         return _finish("QA_READY", "UNVERIFIED")
     render_sha = str(render_report["render_sha256"])
 

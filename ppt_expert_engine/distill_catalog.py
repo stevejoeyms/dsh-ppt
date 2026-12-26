@@ -354,13 +354,32 @@ def verify_coverage(catalog: dict[str, Any]) -> dict[str, Any]:
         )
 
     seen_members: set[str] = set()
-    selected_by_mode: dict[str, int] = {}
+    seen_eids: set[str] = set()
+    seen_vids: set[str] = set()
+    selected_by_mode: dict[str, set[str]] = {}
     for v in catalog.get("selected_variants", []):
-        eid = v["expression_id"]
-        selected_by_mode[eid] = selected_by_mode.get(eid, 0) + 1
+        vid = str(v.get("variant_id") or "")
+        eid = str(v.get("expression_id") or "")
+        if not vid or vid in seen_vids:
+            raise EngineError(
+                "EXPRESSION_COVERAGE_INCOMPLETE",
+                f"Duplicate or empty variant_id in selected_variants: {vid!r}.",
+                {"variant_id": vid, "expression_id": eid},
+            )
+        seen_vids.add(vid)
+        selected_by_mode.setdefault(eid, set()).add(vid)
 
+    mode_ids: set[str] = set()
     for mode in catalog.get("expression_modes", []):
-        eid = mode["expression_id"]
+        eid = str(mode.get("expression_id") or "")
+        if not eid or eid in seen_eids:
+            raise EngineError(
+                "EXPRESSION_COVERAGE_INCOMPLETE",
+                f"Duplicate or empty expression_id in expression_modes: {eid!r}.",
+                {"expression_id": eid},
+            )
+        seen_eids.add(eid)
+        mode_ids.add(eid)
         members = mode.get("member_page_ids", [])
         if not members:
             raise EngineError(
@@ -375,12 +394,32 @@ def verify_coverage(catalog: dict[str, Any]) -> dict[str, Any]:
                     {"page_id": pid, "expression_id": eid},
                 )
             seen_members.add(pid)
-        if selected_by_mode.get(eid, 0) < 1:
+        actual_vids = selected_by_mode.get(eid, set())
+        if len(actual_vids) < 1:
             raise EngineError(
                 "EXPRESSION_COVERAGE_INCOMPLETE",
                 f"Expression mode '{eid}' has no selected representative variant.",
                 {"expression_id": eid},
             )
+        declared_vids = {str(v) for v in mode.get("selected_variant_ids", [])}
+        if declared_vids and declared_vids != actual_vids:
+            raise EngineError(
+                "EXPRESSION_COVERAGE_INCOMPLETE",
+                f"Expression mode '{eid}' selected_variant_ids mismatch against selected_variants.",
+                {
+                    "expression_id": eid,
+                    "declared": sorted(declared_vids),
+                    "actual": sorted(actual_vids),
+                },
+            )
+
+    orphan_eids = sorted(set(selected_by_mode.keys()) - mode_ids)
+    if orphan_eids:
+        raise EngineError(
+            "EXPRESSION_COVERAGE_INCOMPLETE",
+            f"selected_variants reference unknown expression_id(s): {orphan_eids}.",
+            {"orphan_expression_ids": orphan_eids},
+        )
 
     if len(seen_members) != assigned_visible_count:
         raise EngineError(
@@ -455,6 +494,7 @@ def build_catalog(
     selected_variants: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     mode_anchors: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    seen_expression_ids: set[str] = set()
     node_tracker = assist_tracker if assist_tracker is not None else AssistTracker()
     calls_before = node_tracker.llm_call_count
 
@@ -469,6 +509,21 @@ def build_catalog(
         )
         exp_digest = hashlib.sha256(repr(exp_key).encode("utf-8")).hexdigest()[:8]
         expression_id = f"exp_{exp_digest}"
+        if expression_id in seen_expression_ids:
+            disambig_key = (
+                exp_key,
+                anchor_page.get("text_signature") or anchor_page.get("page_id") or "",
+                sorted(p["page_id"] for p, _ in cluster),
+            )
+            sub = hashlib.sha256(repr(disambig_key).encode("utf-8")).hexdigest()[:4]
+            cand = f"exp_{exp_digest}_{sub}"
+            salt = 1
+            while cand in seen_expression_ids:
+                salt += 1
+                sub = hashlib.sha256(f"{repr(disambig_key)}:{salt}".encode("utf-8")).hexdigest()[:4]
+                cand = f"exp_{exp_digest}_{sub}"
+            expression_id = cand
+        seen_expression_ids.add(expression_id)
 
         variants, alternates = _select_mode_variants(expression_id, cluster)
         if assist_config is not None and "s2" in assist_config.enabled_nodes and len(variants) > 1:

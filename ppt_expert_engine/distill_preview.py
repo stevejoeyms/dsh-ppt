@@ -37,6 +37,11 @@ def evaluate_m1_gate(catalog: dict[str, Any]) -> dict[str, Any]:
         if selected_by_mode.get(str(m.get("expression_id", "")), 0) < 1
     ]
     scarcity_warnings = [w for w in warnings if isinstance(w, dict) and w.get("code") == "VARIANT_SCARCITY"]
+    actionable_warnings = [
+        w
+        for w in warnings
+        if isinstance(w, dict) and str(w.get("severity") or "warning").lower() != "info"
+    ]
 
     reasons: list[str] = []
     if coverage_ratio < 1.0:
@@ -46,12 +51,15 @@ def evaluate_m1_gate(catalog: dict[str, Any]) -> dict[str, Any]:
 
     if reasons:
         status = "red"
-    elif scarcity_warnings:
+    elif actionable_warnings:
         status = "yellow"
-        reasons.append(f"{len(scarcity_warnings)} expression mode(s) flagged VARIANT_SCARCITY")
+        codes = sorted({str(w.get("code") or "WARNING") for w in actionable_warnings})
+        reasons.append(
+            f"{len(actionable_warnings)} actionable warning(s) flagged: {', '.join(codes)}"
+        )
     else:
         status = "green"
-        reasons.append("Full expression coverage with sufficient variant diversity")
+        reasons.append("Full expression coverage; no actionable warnings")
 
     return {
         "status": status,

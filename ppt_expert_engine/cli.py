@@ -292,6 +292,12 @@ def build_parser() -> argparse.ArgumentParser:
     ir.add_argument("--theme", default=None)
     ir.add_argument("--preset", default="consulting-async")
     ir.add_argument("--override", default=None)
+    ir.add_argument(
+        "--brief-gate",
+        choices=["required", "optional"],
+        default="required",
+        help="Require structured brief in fact_base.json (default: required; use optional for legacy flows)",
+    )
 
     gs = sub.add_parser("get-run-state", help="Read run_state.json and artifact summaries for a run")
     gs.add_argument("--workspace", required=True)
@@ -306,6 +312,11 @@ def build_parser() -> argparse.ArgumentParser:
     cfb.add_argument("--workspace", required=True)
     cfb.add_argument("--run-id", required=True)
     cfb.add_argument("--review-token", required=True, help="Review token from save-fact-base")
+    cfb.add_argument(
+        "--expected-sha256",
+        default=None,
+        help="Optional prefix (>=12 chars) or full fact_base_sha256 from reviewed alignment card",
+    )
 
     sp = sub.add_parser("save-plan", help="Save storyline_plan.json")
     sp.add_argument("--workspace", required=True)
@@ -339,6 +350,7 @@ def build_parser() -> argparse.ArgumentParser:
     gsb.add_argument("--workspace", required=True)
     gsb.add_argument("--run-id", required=True)
     gsb.add_argument("--slide-id", required=True)
+    gsb.add_argument("--max-context-tokens", type=int, default=1600)
 
     rv = sub.add_parser("recall-viz", help="Recall visualization candidates or validate references via ppt-master")
     rv.add_argument("--subcmd", choices=["recall", "validate"], default=None)
@@ -602,6 +614,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 theme_id=args.theme,
                 preset_id=args.preset,
                 override_path=args.override,
+                brief_gate=args.brief_gate,
             )
         elif args.command == "get-run-state":
             ws = _resolve_workspace(args.workspace, host_ws)
@@ -613,7 +626,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = save_fact_base(ws, args.run_id, fb_obj)
         elif args.command == "confirm-fact-base":
             ws = _resolve_workspace(args.workspace, host_ws)
-            res = confirm_fact_base(ws, args.run_id, args.review_token)
+            res = confirm_fact_base(
+                ws,
+                args.run_id,
+                args.review_token,
+                expected_sha256=args.expected_sha256,
+            )
         elif args.command == "save-plan":
             ws = _resolve_workspace(args.workspace, host_ws)
             plan_obj = _read_json_arg(args.plan, [ws, eng_root])
@@ -637,7 +655,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             ws = _resolve_workspace(args.workspace, host_ws)
             from .workflow import get_slide_brief
 
-            res = get_slide_brief(ws, args.run_id, args.slide_id)
+            res = get_slide_brief(
+                ws,
+                args.run_id,
+                args.slide_id,
+                max_context_tokens=args.max_context_tokens,
+            )
         elif args.command == "recall-viz":
             subcmd, rest = _parse_subcmd_and_args(
                 args.subcmd, [*unknown, *args.rest], ("recall", "validate"), "recall-viz"
@@ -705,7 +728,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                         raise EngineError("INVALID_PATH", f"Target PPTX not found: {args.target}")
                 else:
                     target_pptx = Path(state.get("export_pptx", rdir / "exports" / f"{args.run_id}.pptx"))
-                res = lint_post_pptx(target_pptx)
+                fb_for_post: dict | None = None
+                fb_p = rdir / "fact_base.json"
+                if fb_p.is_file():
+                    try:
+                        loaded = json.loads(fb_p.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            fb_for_post = loaded
+                    except Exception:
+                        fb_for_post = None
+                res = lint_post_pptx(target_pptx, fact_doc=fb_for_post)
                 if not res["ok"]:
                     raise EngineError("POST_GATE_FAILED", "qa-lint --stage post failed.", res)
         elif args.command == "build-pptx":
@@ -760,7 +792,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             raise EngineError("UNKNOWN_COMMAND", f"Unknown command: {args.command}")
         print(json.dumps(strip_review_tokens(res), ensure_ascii=False, indent=2, allow_nan=False))
-        if args.command == "recheck-deck" and not (isinstance(res, dict) and res.get("ok")):
+        if args.command in {"recheck-deck", "preflight"} and not (isinstance(res, dict) and res.get("ok")):
             return 1
         return 0
     except EngineError as err:

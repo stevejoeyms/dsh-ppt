@@ -19,6 +19,7 @@ from .errors import EngineError
 from .qa_lint import lint_post_pptx
 from .run_state import run_dir_for
 from .security import atomic_write_json
+from .semantic_bindings import SEMANTIC_RULES_VERSION
 
 
 def _utc_now() -> str:
@@ -106,7 +107,9 @@ def _vertical_void_findings(prs: Any) -> list[dict[str, Any]]:
                 merged[-1][1] = max(merged[-1][1], b)
             else:
                 merged.append([a, b])
-        max_gap = max((cur[0] - prev[1]) for prev, cur in zip(merged, merged[1:]))
+        if len(merged) < 2:
+            continue
+        max_gap = max(((cur[0] - prev[1]) for prev, cur in zip(merged, merged[1:])), default=0.0)
         if max_gap > threshold_px:
             findings.append(
                 {
@@ -220,8 +223,23 @@ def recheck_deck(workspace_root: str | Path, run_id: str, pptx_path: str | Path)
             )
         )
 
+    fact_doc: dict[str, Any] | None = None
+    fact_base_sha: str | None = None
+    fb_path = rdir / "fact_base.json"
+    if fb_path.is_file():
+        try:
+            loaded_fb = json.loads(fb_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_fb, dict):
+                fact_doc = loaded_fb
+                from .facts import canonical_fact_base_sha256
+
+                fact_base_sha = canonical_fact_base_sha256(fact_doc)
+        except Exception:
+            fact_doc = None
+            fact_base_sha = None
+
     try:
-        post = lint_post_pptx(resolved)
+        post = lint_post_pptx(resolved, fact_doc=fact_doc)
     except EngineError as exc:
         return _invalid_input(exc)
 
@@ -252,25 +270,31 @@ def recheck_deck(workspace_root: str | Path, run_id: str, pptx_path: str | Path)
             cached_doc = json.loads(existing)
         except Exception:
             cached_doc = {}
-        cached_verdict = str(cached_doc.get("recheck_verdict") or "ISSUES_FOUND")
-        state_after = state_path.read_bytes() if state_path.is_file() else None
-        if state_before != state_after:
-            raise EngineError(
-                "RECHECK_STATE_MUTATED",
-                "run_state.json changed during recheck; read-only invariant violated.",
-            )
-        return {
-            "ok": cached_verdict == "PASS",
-            "recheck_verdict": cached_verdict,
-            "recheck_id": recheck_id,
-            "recheck_report": str(report_path),
-            "input_pptx_sha256": input_sha,
-            "cached": True,
-            "cached_report_sha256": hashlib.sha256(existing.encode("utf-8")).hexdigest(),
-        }
+        if (
+            cached_doc.get("semantic_rules_version") == SEMANTIC_RULES_VERSION
+            and cached_doc.get("fact_base_sha256") == fact_base_sha
+        ):
+            cached_verdict = str(cached_doc.get("recheck_verdict") or "ISSUES_FOUND")
+            state_after = state_path.read_bytes() if state_path.is_file() else None
+            if state_before != state_after:
+                raise EngineError(
+                    "RECHECK_STATE_MUTATED",
+                    "run_state.json changed during recheck; read-only invariant violated.",
+                )
+            return {
+                "ok": cached_verdict == "PASS",
+                "recheck_verdict": cached_verdict,
+                "recheck_id": recheck_id,
+                "recheck_report": str(report_path),
+                "input_pptx_sha256": input_sha,
+                "cached": True,
+                "cached_report_sha256": hashlib.sha256(existing.encode("utf-8")).hexdigest(),
+            }
 
     report = {
         "schema_version": "1.0",
+        "semantic_rules_version": SEMANTIC_RULES_VERSION,
+        "fact_base_sha256": fact_base_sha,
         "run_id": run_id,
         "recheck_id": recheck_id,
         "input_pptx_sha256": input_sha,

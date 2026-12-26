@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import posixpath
+import zipfile
 from pathlib import Path
 from typing import Any
 
 from .distill_schemas import SCHEMA_VERSION, validate_document
 from .errors import EngineError
-from .security import atomic_write_json
+from .security import atomic_write_json, parse_xml_safe
 
 _UNEDITABLE_RISKS = frozenset({"uneditable_vector", "3d_chart", "smartart"})
 _RASTER_DOMINANT_CARRIERS = frozenset({"image"})
@@ -70,29 +72,112 @@ _UNEDITABLE_XML_MARKERS = (
 )
 
 
-def _shape_level_editable(pptx_path: Path | str | None, slide_number: int) -> bool | None:
-    """Probe one slide for uneditable constructs (SmartArt/OLE/3D charts).
+_UNEDITABLE_CHART_MARKERS = (
+    "bar3dchart",
+    "pie3dchart",
+    "line3dchart",
+    "area3dchart",
+    "surface3dchart",
+    "view3d",
+)
 
-    Returns True/False on a decisive probe, None when verification is impossible
-    (missing backing, unparsable archive, slide out of range) so callers can
-    honestly record 'shape_level_unverified' instead of claiming verification.
+
+def _resolve_rels_part(part_name: str) -> str:
+    parent = posixpath.dirname(part_name)
+    base = posixpath.basename(part_name)
+    return posixpath.join(parent, "_rels", f"{base}.rels")
+
+
+def _resolve_target_part(source_part: str, target: str) -> str:
+    if target.startswith("/"):
+        return target.lstrip("/")
+    return posixpath.normpath(posixpath.join(posixpath.dirname(source_part), target))
+
+
+def _resolve_slide_part_by_number(zf: zipfile.ZipFile, slide_number: int) -> str | None:
+    if "ppt/presentation.xml" not in zf.namelist():
+        return None
+    pres_root = parse_xml_safe(zf.read("ppt/presentation.xml"))
+    rels_part = _resolve_rels_part("ppt/presentation.xml")
+    if rels_part not in zf.namelist():
+        return None
+    rels_root = parse_xml_safe(zf.read(rels_part))
+    rid_map: dict[str, str] = {}
+    for rel in rels_root:
+        rid = rel.attrib.get("Id")
+        target = rel.attrib.get("Target")
+        if rid and target:
+            rid_map[rid] = _resolve_target_part("ppt/presentation.xml", target)
+    sld_ids = [
+        el
+        for el in pres_root.iter()
+        if isinstance(el.tag, str) and el.tag.split("}")[-1] == "sldId"
+    ]
+    idx = int(slide_number) - 1
+    if idx < 0 or idx >= len(sld_ids):
+        return None
+    rid = None
+    for k, v in sld_ids[idx].attrib.items():
+        if k.endswith("}id") or k == "id":
+            if v in rid_map:
+                rid = v
+                break
+    return rid_map.get(rid) if rid else None
+
+
+def _shape_level_editable(
+    pptx_path: Path | str | None,
+    slide_number: int,
+    *,
+    slide_part: str | None = None,
+) -> bool | None:
+    """Probe one slide (and its related chart XMLs) for uneditable constructs (SmartArt/OLE/3D charts).
+
+    Prefers exact ZIP slide_part lookup to avoid hidden-slide index shift; falls back to
+    presentation.xml sldIdLst indexing when slide_part is not supplied.
+    Returns True/False on a decisive probe, None when verification is impossible.
     """
     if not pptx_path:
         return None
     try:
-        from lxml import etree
-        from pptx import Presentation
+        with zipfile.ZipFile(str(pptx_path), "r") as zf:
+            names = set(zf.namelist())
+            target_part: str | None = None
+            if slide_part:
+                norm_part = str(slide_part).lstrip("/")
+                if norm_part in names:
+                    target_part = norm_part
+                else:
+                    return None
+            else:
+                target_part = _resolve_slide_part_by_number(zf, slide_number)
+                if not target_part or target_part not in names:
+                    return None
 
-        prs = Presentation(str(pptx_path))
-        idx = int(slide_number) - 1
-        if idx < 0 or idx >= len(prs.slides):
-            return None
-        slide_xml = etree.tostring(prs.slides[idx]._element, encoding="unicode").lower()
+            slide_xml = zf.read(target_part).decode("utf-8", errors="ignore").lower()
+            for marker in _UNEDITABLE_XML_MARKERS:
+                if marker in slide_xml:
+                    return False
+
+            rels_part = _resolve_rels_part(target_part)
+            if rels_part in names:
+                rels_root = parse_xml_safe(zf.read(rels_part))
+                for rel in rels_root:
+                    rtype = str(rel.attrib.get("Type") or "").lower()
+                    target = str(rel.attrib.get("Target") or "")
+                    if not target:
+                        continue
+                    if "diagram" in rtype:
+                        return False
+                    if "chart" in rtype:
+                        chart_part = _resolve_target_part(target_part, target)
+                        if chart_part in names:
+                            chart_xml = zf.read(chart_part).decode("utf-8", errors="ignore").lower()
+                            for cm in _UNEDITABLE_CHART_MARKERS:
+                                if cm in chart_xml:
+                                    return False
     except Exception:
         return None
-    for marker in _UNEDITABLE_XML_MARKERS:
-        if marker in slide_xml:
-            return False
     return True
 
 
@@ -148,7 +233,13 @@ def materialize_variants(
                 source_page_number = int(variant.get("page_number"))
             except (TypeError, ValueError):
                 source_page_number = pos + 1
-            probe = _shape_level_editable(backing_pptx, source_page_number)
+            slide_part_val = variant.get("slide_part")
+            if isinstance(slide_part_val, str) and slide_part_val.strip():
+                probe = _shape_level_editable(
+                    backing_pptx, source_page_number, slide_part=slide_part_val.strip()
+                )
+            else:
+                probe = _shape_level_editable(backing_pptx, source_page_number)
             if probe is False:
                 track = "B"
                 reason = f"shape_level_uneditable:{reason}"

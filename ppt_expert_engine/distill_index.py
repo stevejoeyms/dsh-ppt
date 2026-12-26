@@ -201,10 +201,40 @@ def preflight_source(
 
     file_size_bytes = resolved_src.stat().st_size
     if file_size_bytes > MAX_SOURCE_BYTES:
+        slide_count = 0
+        master_count = 0
+        raw_layout_count = 0
+        try:
+            with zipfile.ZipFile(resolved_src, "r") as zf:
+                try:
+                    meta_over = _parse_presentation_meta(zf)
+                    slide_count = int(meta_over["slide_count"])
+                    master_count = int(meta_over["master_count"])
+                    raw_layout_count = int(meta_over["raw_layout_count"])
+                except Exception:
+                    slide_count = sum(
+                        1 for n in zf.namelist() if re.match(r"^ppt/slides/slide\d+\.xml$", n)
+                    )
+        except Exception:
+            pass
+        check_entry_budget(
+            entry=entry,
+            file_size_bytes=file_size_bytes,
+            slide_count=slide_count,
+            master_count=master_count,
+            raw_layout_count=raw_layout_count,
+        )
         raise EngineError(
             "SOURCE_BUDGET_EXCEEDED",
             f"Source PPTX size {file_size_bytes} bytes exceeds 128 MiB limit ({MAX_SOURCE_BYTES} bytes).",
-            {"entry": entry, "file_size_bytes": file_size_bytes, "max_bytes": MAX_SOURCE_BYTES},
+            {
+                "entry": entry,
+                "file_size_bytes": file_size_bytes,
+                "max_bytes": MAX_SOURCE_BYTES,
+                "exceeded_dimensions": [
+                    {"dimension": "file_size_bytes", "actual": file_size_bytes, "limit": MAX_SOURCE_BYTES}
+                ],
+            },
         )
 
     validate_pptx_archive(resolved_src, error_code="DISTILL_FAILED")

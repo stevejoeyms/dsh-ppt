@@ -43,6 +43,8 @@ export function discoverPythonCandidates(config = {}, env = process.env, platfor
 export function buildRuntimeEnv(env = process.env, config = {}) {
   const engineRoot = resolveEngineRoot(env);
   const paths = [engineRoot];
+  const localDeps = path.join(engineRoot, ".deps");
+  if (existsSync(localDeps)) paths.push(localDeps);
   if (env.PYTHONPATH) paths.push(env.PYTHONPATH);
   const nextEnv = {
     ...env,
